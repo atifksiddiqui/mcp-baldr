@@ -9,10 +9,12 @@ For installation and general usage, see the [main README](../README.md).
 | I want to… | Use | Command |
 |------------|-----|---------|
 | **Study** MCP concepts at my own pace (lessons, capability matrix) | Learning Lab + `learn.py` viewer | `python scripts/learn.py lessons` |
-| **Watch** live protocol traffic as a client talks to the gateway | stderr inspector (`--learn`) | `mcp-baldr gateway_config.yaml --learn` |
+| **Watch** the real protocol trace of a client talking to the gateway | stderr inspector (`--learn`) | `mcp-baldr <config> --learn 2>trace.log`, started by your client (see section 2) |
 | **Generate** traffic to watch, without a real client | Traffic-init utility | `python scripts/learn_traffic_init.py` |
 
-A good path for a newcomer: read a couple of lessons, then run the traffic-init utility *with* inspection on so you can read a real trace of the requests you just triggered.
+A good path for a newcomer: read a couple of lessons, then run the traffic-init utility. It starts its own gateway with inspection on and forwards the trace to your terminal, so you read a real trace of the requests it just sent.
+
+One thing to know up front: `--learn` only produces output while something is *talking to* the gateway. A stdio gateway reads requests from the process that launched it, so running `mcp-baldr --learn` in a terminal on its own just waits for input, and a separate script cannot attach to it. Either let a client launch it (section 2) or use the traffic-init utility, which launches its own gateway (section 3).
 
 All three are strictly non-destructive to the protocol: every byte of educational output goes to **stderr**, so the gateway's `stdout` JSON-RPC stream stays a clean pipe that AI clients (Claude Desktop, Cursor, etc.) are never disturbed by.
 
@@ -67,6 +69,8 @@ Run the gateway with `--learn` (or set `learning.learning_mode: true` in config)
 ```bash
 mcp-baldr gateway_config.yaml --learn
 ```
+
+A trace only appears while a client is sending the gateway requests, so this command on its own just waits for input. See [Getting a trace of your own gateway](#getting-a-trace-of-your-own-gateway) below for three ways to supply that traffic.
 
 ### What a trace looks like
 
@@ -138,38 +142,73 @@ learning:
 
 Omit the `learning` block entirely and the gateway runs in raw, high-performance proxy mode with zero inspection overhead. The `--learn` flag force-enables inspection regardless of config, and works with any config including the enhanced tool set (`mcp-baldr enhanced_config.yaml --learn`).
 
-### Tracing an active Claude Desktop / host session
+### Getting a trace of your own gateway
 
-Redirect stderr to a file and tail it in another terminal:
+`--learn` prints a trace only while a client is sending the gateway requests. Three ways to supply one:
+
+**1. Pipe requests in.** No client needed. The gateway reads JSON-RPC from stdin, writes the trace to stderr, and exits when the input ends:
 
 ```bash
-# Terminal 1 — run the gateway, send the trace to a file
-mcp-baldr gateway_config.yaml --learn 2> trace.log
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"demo","version":"1.0"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+| mcp-baldr gateway_config.yaml --learn 2>trace.log
 
-# Terminal 2 — watch it live
-tail -f trace.log
+cat trace.log
 ```
 
-Or redirect stderr from within your host's MCP config, e.g. Claude Desktop (`claude_desktop_config.json`):
+**2. Let a host launch it** (Claude Desktop, Cursor, ...) and send stderr to a file. A host starts the command directly, with no shell, so a `2>` placed in `args` is not a redirect: it is handed to `mcp-baldr` as an argument, and the gateway exits with `unrecognized arguments`. Wrap the command in a shell instead (for example in `claude_desktop_config.json`):
 
 ```json
 {
   "mcpServers": {
     "baldr": {
-      "command": "/path/to/mcp-baldr/.venv/bin/mcp-baldr",
-      "args": ["/path/to/mcp-baldr/gateway_config.yaml", "--learn", "2>", "/tmp/mcp-trace.log"]
+      "command": "/bin/sh",
+      "args": [
+        "-c",
+        "exec /path/to/mcp-baldr/.venv/bin/mcp-baldr /path/to/mcp-baldr/gateway_config.yaml --learn 2>/tmp/mcp-trace.log"
+      ]
     }
   }
 }
 ```
 
-Then `tail -f /tmp/mcp-trace.log` to watch every request, response, routing decision, and error as it happens.
+Then run `tail -f /tmp/mcp-trace.log` while you use the host to watch every request, response, routing decision, and error as it happens. (`exec` replaces the shell with the gateway so shutdown signals reach it. This wrapper assumes a POSIX shell; on Windows use an equivalent wrapper.)
+
+**3. Use the traffic-init utility.** It launches its own gateway and sends scripted traffic; see the next section.
 
 ---
 
 ## 3. Generating traffic (`learn_traffic_init.py`)
 
-When you don't have a real client handy, the traffic-init utility acts as a mock client: it spawns the gateway, triggers tool calls, and prints a visual map of the full packet journey to stderr. Pair it with `--learn` on the gateway and you can read the inspector trace of traffic you generated yourself.
+When you don't have a real client handy, the traffic-init utility acts as a mock client. It starts **its own** gateway subprocess (always with `--learn`), sends scripted traffic, and writes two things to stderr, interleaved: its own `[LEARN]` narration and the gateway's boxed protocol trace.
+
+It cannot attach to a gateway you started separately, because a stdio gateway only talks to whatever launched it. Don't start anything beforehand; just run the script. Capture the narration and the trace together with a stderr redirect:
+
+```bash
+python scripts/learn_traffic_init.py 2>/tmp/trace.log
+```
+
+### Scenarios
+
+Pick what to watch with `--scenario` (default: `basics`):
+
+| `--scenario` | What it shows |
+|--------------|---------------|
+| `basics` (default) | The `initialize` handshake, `tools/list`, and one namespaced `tools/call`: the packet journey below |
+| `resources` | `resources/list`, reversible `baldr+<server>://` URIs, reading a text and a binary resource, resource templates |
+| `prompts` | `prompts/list`, `prompts/get` with arguments, argument completion for a prompt and for a resource |
+| `errors` | The JSON-RPC errors the gateway returns for bad requests (`-32601`, `-32602`), plus a tool-level `isError` result for contrast |
+
+```bash
+python scripts/learn_traffic_init.py --scenario resources
+python scripts/learn_traffic_init.py --scenario errors 2>/tmp/errors-trace.log
+```
+
+`basics` uses the simple tool mock (plus live Brave Search if a key is set, below). The other scenarios use the capability-complete mock (`examples/full_mock_server.py`), and `errors` adds the enhanced tool mock for the `isError` example. A scenario that needs a capability the gateway doesn't have (for example `resources` against `gateway_config.yaml`) says so and stops instead of failing.
+
+More scenarios (subscriptions, pagination, the sampling relay, stdio and HTTP downstreams side by side, a run-everything mode, and a downstream-crash probe) are planned; see the Roadmap in the [README](../README.md).
 
 ### Packet journey
 
@@ -194,7 +233,7 @@ Gateway → Client (result on stdout)
 python scripts/learn_traffic_init.py
 ```
 
-Without `BRAVE_API_KEY`, the script targets the local mock server (`local__echo`) and explains how to obtain and configure a Brave Search API key for the live path.
+Without `BRAVE_API_KEY`, the `basics` scenario targets the local mock server (`local__echo`) and explains how to obtain and configure a Brave Search API key for the live path.
 
 ### Online mode (with API key)
 
@@ -203,11 +242,11 @@ export BRAVE_API_KEY="your-api-key"
 python scripts/learn_traffic_init.py
 ```
 
-With the key detected, the script enables the live Brave Search server, calls `search__brave_web_search`, and maps the full journey through the external endpoint. If the live server fails to start (missing npx, invalid key, network error), it catches the error, explains it, and falls back to offline mode — no stack trace.
+With the key detected, the script enables the live Brave Search server, calls `search__brave_web_search`, and maps the full journey through the external endpoint. If the live server fails to start (missing npx, invalid key, network error), it catches the error, explains it, and falls back to offline mode — no stack trace. The live search server applies to the `basics` scenario only.
 
 ### Against a specific config (`--config`)
 
-Point the utility at any gateway config; it discovers whatever tools the config exposes and calls one, regardless of namespace prefix. The config is used as-is and never modified or deleted.
+Point the utility at any gateway config. The gateway is always started with `--learn`, so you get the trace even if the config has no `learning` block. With `basics` it discovers whatever tools the config exposes and calls one, regardless of namespace prefix; other scenarios skip steps the config can't support. The config is used as-is and never modified or deleted.
 
 ```bash
 python scripts/learn_traffic_init.py --config gateway_config.yaml   # basic tool set
@@ -277,5 +316,6 @@ Keys whose names look sensitive are masked; values that *look* like secrets (bea
 - MCP Fundamentals curriculum (4 lessons × 3 depth levels) with real source references
 - Gateway wiring that captures real events, verified isolated when disabled
 - The `learn.py` terminal viewer and the honest capability matrix
+- Scenario-based traffic generation (`basics`, `resources`, `prompts`, `errors`) with the gateway's trace forwarded
 
-**Not yet built (deferred):** the browser UI and interactive architecture diagram, guided exercises, knowledge-check quizzes, and the Transport/Security labs. A web front-end is a separate project; this layer is designed so any UI can be built on the same event and curriculum data.
+**Not yet built (deferred):** the browser UI and interactive architecture diagram, guided exercises, knowledge-check quizzes, the Transport/Security labs, and the remaining traffic scenarios (subscriptions, pagination, sampling relay, mixed stdio + HTTP, run-everything mode, downstream-crash probe). A web front-end is a separate project; this layer is designed so any UI can be built on the same event and curriculum data.

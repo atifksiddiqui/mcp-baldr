@@ -4,6 +4,30 @@ All notable development milestones for Baldr (mcp-baldr) are recorded here,
 organized by the build phase in which they landed. The project is
 pre-1.0; versions will be tagged as the API stabilizes.
 
+## Phase 9 — Learning Lab: Traffic Scenarios
+
+- Fixed `scripts/learn_traffic_init.py` discarding the gateway's `--learn` trace:
+  the spawned gateway's stderr pipe was never read, so only the script's own
+  narration was visible. The trace is now forwarded to stderr (so
+  `2>trace.log` captures both) and the pipe is drained continuously, which
+  also removes a latent hang when the trace exceeded the pipe buffer
+- The gateway is always started with `--learn`, so traffic-init works with
+  configs that have no `learning` block
+- `--scenario`: `basics` (default, unchanged flow), `resources`, `prompts`,
+  `errors`. Non-basics scenarios use `full_mock_server.py`; `errors` adds the
+  enhanced mock for a tool-level `isError` example. Steps a config can't
+  support are skipped with an explanation
+- `docs/LEARNING.md` corrected: a stdio gateway can't be attached to from
+  another process; removed a Claude Desktop example that passed `2>` as a
+  literal argument (the gateway exited with `unrecognized arguments`) in favor
+  of a working `sh -c` wrapper; documented the scenarios
+
+Deferred (tracked in the README Roadmap):
+
+- Scenarios: `subscriptions`, `pagination`, `relay` (sampling advertised vs
+  refused), `multi` (stdio + HTTP side by side with version negotiation
+  visible), `all`, and a downstream-crash probe for `errors`
+
 ## Phase 8 — Downstream Streamable HTTP Transport
 
 Baldr can now aggregate **remote** MCP servers over the MCP 2026-07-28

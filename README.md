@@ -46,7 +46,8 @@ Capabilities per transport: **stdio** downstreams support the full surface above
 # 1. Clone and install
 git clone https://github.com/atifksiddiqui/mcp-baldr.git && cd mcp-baldr
 python3 -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"      # dev (pytest, ruff); use `pip install .` for runtime only
+pip install -e ".[dev]"   # for developing: the gateway plus pytest and ruff
+# pip install .           # for just running it: the gateway only
 
 # 2. Verify it works with the built-in mock servers
 python scripts/quick_e2e.py
@@ -269,6 +270,7 @@ Project history by phase lives in **[CHANGELOG.md](CHANGELOG.md)**. Not yet buil
 
 - **Streamable HTTP — full parity with stdio** — the downstream HTTP transport lands the request/response surface; still to do: server→client requests over HTTP (sampling/elicitation/roots via Multi Round-Trip Requests, SEP-2322), live change notifications via `subscriptions/listen`, authentication beyond static headers (OAuth), backward-compat with the legacy HTTP+SSE / pre-2026-07-28 Streamable HTTP revisions, **proactive connection-health detection** (a crashed/unreachable HTTP downstream is currently caught reactively on the next request, not auto-unregistered via a health monitor like stdio crashes), and **per-request timeout override** (the configured `timeout` is applied session-wide; a per-call override is accepted but not yet plumbed through the SDK session).
 - **Upstream Streamable HTTP** — let AI clients connect to Baldr itself over HTTP (today Baldr serves its upstream interface over stdio only).
+- **More traffic-init scenarios** — `scripts/learn_traffic_init.py` ships `basics`, `resources`, `prompts` and `errors`. Still to build: `subscriptions` (subscribe, a live `resources/updated`, `list_changed`, unsubscribe), `pagination` (walk `nextCursor` pages across downstreams), `relay` (a client that advertises `sampling` versus one that doesn't, which is refused), `multi` (stdio and HTTP downstreams side by side, with version negotiation visible), `all` (run every scenario in order), and a downstream-crash probe for the `errors` scenario.
 - **Persistence layer** — gateway state is currently in-memory (the only on-disk state is the Learning Lab's progress file).
 - **Interactive architecture diagram (web UI)** — a browser-based explorer over the Learning Lab's event and curriculum data.
 
