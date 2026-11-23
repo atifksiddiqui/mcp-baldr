@@ -1,0 +1,79 @@
+# Real MCP Servers Configuration
+# ──────────────────────────────
+# Genuine, free, key-less MCP servers running alongside a mock server, so you
+# can try the gateway against real third-party servers instead of only mocks.
+# All of these come from the official reference-server collection:
+#   https://github.com/modelcontextprotocol/servers
+#
+# Run from the repository root (the mock server path below is relative):
+#
+#   mcp-baldr examples/real_servers_config.yaml
+#   python scripts/learn_traffic_init.py --config examples/real_servers_config.yaml
+#
+# PREREQUISITES
+#   time, fetch  Python servers. Install them into the same environment that
+#                `python3` resolves to when the gateway runs (your activated
+#                virtualenv, for example):
+#                    pip install mcp-server-time mcp-server-fetch
+#                No Python environment to manage? Use the uvx alternatives in
+#                the comments below (requires https://docs.astral.sh/uv/).
+#   memory       Node server run through npx. Needs Node.js and network access
+#                on first run (the package is downloaded from npm).
+#
+# IMPORTANT: if any ENABLED server fails to start, the whole gateway fails to
+# start. If you can't run one of these, set `enabled: false` on that entry.
+#
+# NOTE: `fetch` can retrieve any public web page from this machine on behalf of
+# whatever client is connected. That is its purpose, but be aware of it.
+servers:
+  # Mock server with the default tool set, for comparison with the real ones.
+  # Provides: mock_a__echo, mock_a__add
+  - name: mock_a
+    command: python3
+    args:
+      - examples/mock_server.py
+    enabled: true
+
+  # Time and timezone conversion (IANA timezone names).
+  # Provides: time__get_current_time, time__convert_time, time__get_time_ago
+  - name: time
+    command: python3
+    args: ["-m", "mcp_server_time"]
+    enabled: true
+  # uvx alternative (no pip install needed):
+  #   command: uvx
+  #   args: ["mcp-server-time"]
+
+  # Fetch a public URL and return it as Markdown (real network I/O).
+  # Provides: fetch__fetch (a tool, and also a prompt of the same name)
+  - name: fetch
+    command: python3
+    args: ["-m", "mcp_server_fetch"]
+    enabled: true
+  # uvx alternative (no pip install needed):
+  #   command: uvx
+  #   args: ["mcp-server-fetch"]
+
+  # Knowledge-graph memory kept in memory for the session.
+  # Provides: memory__create_entities, memory__read_graph, memory__search_nodes,
+  #           and 6 more tools, plus a knowledge-graph resource.
+  # First run downloads the package from npm, so allow extra time.
+  - name: memory
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-memory"]
+    timeout: 120
+    enabled: true
+
+  # Reference/test server exposing tools, prompts, and resources.
+  # DISABLED by default: it needs Node.js 20 or newer. On Node 18 it crashes at
+  # startup ("ReferenceError: crypto is not defined"), which would stop the whole
+  # gateway. Check with `node --version`, then set enabled: true.
+  - name: everything
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-everything"]
+    timeout: 120
+    enabled: false
+
+logging:
+  level: INFO        # DEBUG | INFO | WARNING | ERROR | CRITICAL
+  format: json       # json | text

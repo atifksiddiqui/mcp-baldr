@@ -22,8 +22,22 @@ pre-1.0; versions will be tagged as the API stabilizes.
   literal argument (the gateway exited with `unrecognized arguments`) in favor
   of a working `sh -c` wrapper; documented the scenarios
 
+- `examples/real_servers_config.yaml`: real, key-less reference servers (`time`,
+  `fetch`, `memory`) alongside a mock, each verified through the gateway
+  (real timezone conversion, a real `example.com` fetch, a knowledge-graph
+  resource). The `everything` reference server is included disabled because it
+  needs Node.js 20+ (it crashes on Node 18)
+- The `prompts` traffic scenario now sends a valid URL for URL-like arguments
+  and narrates a rejected `prompts/get` instead of aborting, so it works
+  against real servers that validate their inputs
+
 Deferred (tracked in the README Roadmap):
 
+- Downstream fault isolation: one enabled downstream that fails to start
+  currently aborts the whole gateway; a single response over ~64 KiB kills a
+  server's reader permanently (a bug); the stderr buffer and notification
+  tasks are unbounded. Planned work and open decisions are in the README
+  Roadmap
 - Scenarios: `subscriptions`, `pagination`, `relay` (sampling advertised vs
   refused), `multi` (stdio + HTTP side by side with version negotiation
   visible), `all`, and a downstream-crash probe for `errors`

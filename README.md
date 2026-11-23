@@ -169,6 +169,14 @@ servers:
 
 An AI client then sees `fs__read_file`, `github__create_issue`, `sqlite__query`, etc. — all through one connection, no collisions.
 
+### Try it with real servers
+
+`examples/real_servers_config.yaml` runs genuine, free, key-less MCP servers (`time`, `fetch`, `memory`) next to a mock, so you can see the gateway aggregate real third-party servers. Its header lists the prerequisites (a `pip install` for the two Python servers, and Node.js for `memory`). If any enabled server in a config can't start, the whole gateway fails to start, so disable the ones you can't run.
+
+```bash
+mcp-baldr examples/real_servers_config.yaml
+```
+
 ### Remote servers over Streamable HTTP
 
 Set `type: http` to aggregate a remote MCP server speaking the 2026-07-28 Streamable HTTP binding, alongside (or instead of) local stdio servers:
@@ -270,6 +278,10 @@ Project history by phase lives in **[CHANGELOG.md](CHANGELOG.md)**. Not yet buil
 
 - **Streamable HTTP — full parity with stdio** — the downstream HTTP transport lands the request/response surface; still to do: server→client requests over HTTP (sampling/elicitation/roots via Multi Round-Trip Requests, SEP-2322), live change notifications via `subscriptions/listen`, authentication beyond static headers (OAuth), backward-compat with the legacy HTTP+SSE / pre-2026-07-28 Streamable HTTP revisions, **proactive connection-health detection** (a crashed/unreachable HTTP downstream is currently caught reactively on the next request, not auto-unregistered via a health monitor like stdio crashes), and **per-request timeout override** (the configured `timeout` is applied session-wide; a per-call override is accepted but not yet plumbed through the SDK session).
 - **Upstream Streamable HTTP** — let AI clients connect to Baldr itself over HTTP (today Baldr serves its upstream interface over stdio only).
+- **Downstream fault isolation** — one misbehaving server should never take the gateway down. Gaps confirmed by testing a deliberately faulty server:
+  - *Startup:* if one enabled downstream fails to start (missing command, exits immediately, hangs on `initialize`, or errors on `tools/list`), the whole gateway aborts, and servers that already started are not cleaned up. Planned: start servers concurrently, each in its own `try/except` with its own timeout; clean up and mark a failed server unhealthy; log a summary such as "3 of 4 servers healthy". Open decisions: tolerate failures by default with an opt-in `startup.fail_fast`; whether to start anyway or exit non-zero when every server fails; background retry of failed servers.
+  - *Large responses (bug):* a single downstream response over about 64 KiB (one JSON line) permanently kills that server's reader, so every later call to it times out while it still looks healthy. Planned: raise the line limit, make the reader survive a bad message, and kill a server whose reader dies so the existing crash handling takes over.
+  - *Unbounded buffers (from code review, not yet tested):* the stderr buffer grows without limit, and a flood of notifications spawns unbounded tasks. Planned: bound both.
 - **More traffic-init scenarios** — `scripts/learn_traffic_init.py` ships `basics`, `resources`, `prompts` and `errors`. Still to build: `subscriptions` (subscribe, a live `resources/updated`, `list_changed`, unsubscribe), `pagination` (walk `nextCursor` pages across downstreams), `relay` (a client that advertises `sampling` versus one that doesn't, which is refused), `multi` (stdio and HTTP downstreams side by side, with version negotiation visible), `all` (run every scenario in order), and a downstream-crash probe for the `errors` scenario.
 - **Persistence layer** — gateway state is currently in-memory (the only on-disk state is the Learning Lab's progress file).
 - **Interactive architecture diagram (web UI)** — a browser-based explorer over the Learning Lab's event and curriculum data.

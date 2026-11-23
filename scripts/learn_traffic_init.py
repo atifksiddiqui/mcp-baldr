@@ -548,14 +548,27 @@ async def _scenario_prompts(client: _GatewayClient) -> None:
     _log("")
 
     pick = prompts[0]
-    arguments = {a["name"]: "example" for a in pick.get("arguments", []) if a.get("required")}
+    # Generic sample values; arguments that look like URLs get a valid URL because
+    # real servers (e.g. fetch) validate their inputs.
+    arguments = {
+        a["name"]: ("https://example.com" if "url" in a["name"].lower() else "example")
+        for a in pick.get("arguments", [])
+        if a.get("required")
+    }
     _log(f"Step 3: Getting a prompt: {_GREEN}{pick['name']}{_RESET}")
     _log(f"  → Client sends prompts/get (arguments: {json.dumps(arguments)})")
-    got = await client.call("prompts/get", {"name": pick["name"], "arguments": arguments})
-    for message in got.get("messages", []):
-        content = message.get("content", {})
-        text = content.get("text", json.dumps(content)) if isinstance(content, dict) else content
-        _log(f'  ← {message.get("role", "?")}: "{text}"')
+    try:
+        got = await client.call("prompts/get", {"name": pick["name"], "arguments": arguments})
+    except StdioTransportError as exc:
+        # Real servers can reject the generic sample values; narrate it and carry on.
+        _log(f"  ← {_YELLOW}the server rejected the sample arguments:{_RESET} {exc}")
+    else:
+        for message in got.get("messages", []):
+            content = message.get("content", {})
+            text = (
+                content.get("text", json.dumps(content)) if isinstance(content, dict) else content
+            )
+            _log(f'  ← {message.get("role", "?")}: "{text}"')
     _log("")
 
     if "completions" not in caps:

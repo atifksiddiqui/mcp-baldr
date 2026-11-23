@@ -255,6 +255,12 @@ python scripts/learn_traffic_init.py --config enhanced_config.yaml  # enhanced t
 
 The learning network config (`examples/learning_network_config.yaml`) defines a `local` namespace (offline mock) and a `search` namespace (live Brave Search, enabled automatically only when a key is present).
 
+To watch the gateway handle genuine third-party servers instead of mocks, point the utility at `examples/real_servers_config.yaml` (see its header for prerequisites). Real servers validate their inputs and behave less predictably than the mocks, which makes the `errors` and `prompts` scenarios more interesting:
+
+```bash
+python scripts/learn_traffic_init.py --config examples/real_servers_config.yaml --scenario prompts
+```
+
 ---
 
 ## Enhanced mock tools
