@@ -1178,6 +1178,20 @@ class Gateway:
                 self._send_error(None, ERR_PARSE, "Parse error")
                 continue
 
+            # Only JSON objects are JSON-RPC messages.  A JSON array is a
+            # JSON-RPC batch, which MCP does not support (removed in
+            # 2025-06-18); any other JSON value is simply invalid.  Answer with
+            # Invalid Request instead of letting the line crash the loop.
+            if not isinstance(message, dict):
+                reason = (
+                    "Batch requests are not supported"
+                    if isinstance(message, list)
+                    else "Message must be a JSON object"
+                )
+                self._record_error(None, ERR_INVALID_REQUEST, reason)
+                self._send_error(None, ERR_INVALID_REQUEST, reason)
+                continue
+
             # A response to a gateway→client request (sampling/elicitation/
             # roots relay) has an id but no method — resolve it and move on.
             if self._resolve_client_response(message):
@@ -1186,6 +1200,21 @@ class Gateway:
             msg_id = message.get("id")
             method = message.get("method", "")
             params = message.get("params", {})
+
+            if "method" not in message:
+                if "result" in message or "error" in message:
+                    # A response the gateway never asked for.  JSON-RPC forbids
+                    # replying to a response, so drop it (visibly).
+                    logger.warning(
+                        "Ignoring response from client that matches no pending request",
+                        extra={"id": msg_id},
+                    )
+                    continue
+                if msg_id is not None:
+                    reason = "Request is missing 'method'"
+                    self._record_error(msg_id, ERR_INVALID_REQUEST, reason)
+                    self._send_error(msg_id, ERR_INVALID_REQUEST, reason)
+                continue
 
             # Notifications (no id) — no response expected.
             if msg_id is None:
@@ -1203,15 +1232,8 @@ class Gateway:
                 )
                 continue
 
-            if self.inspector:
-                self.inspector.client_request(method, params, msg_id)
-            if self.collector is not None:
-                self.collector.record(
-                    ProcessingStage.CLIENT_REQUEST,
-                    method=method,
-                    request_id=msg_id,
-                    metadata={"params": params},
-                )
+            # The request is traced (inspector + collector) once, in
+            # _process_client_request.
             logger.debug(
                 "← request from client",
                 extra={"method": method, "id": msg_id},

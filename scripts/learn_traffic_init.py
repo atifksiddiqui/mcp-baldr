@@ -71,6 +71,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from mcp_baldr.config import load_config
 from mcp_baldr.protocol.pagination import InvalidCursorError, decode_cursor
 from mcp_baldr.protocol.uri import NamespacedURIError, decode_namespaced_uri, encode_namespaced_uri
 from mcp_baldr.transports.stdio import StdioTransportError
@@ -596,7 +597,30 @@ async def _handshake(client: _GatewayClient, capabilities: dict | None = None) -
 # -- Scenarios -----------------------------------------------------------------
 
 
-async def _scenario_basics(client: _GatewayClient, online: bool) -> None:
+def _server_transports(config_path: Path) -> dict[str, str]:
+    """Map each configured server name to its transport type (``stdio``/``http``).
+
+    Used only to label narration correctly; an unreadable config yields an
+    empty map and the narration falls back to transport-neutral wording.
+    """
+    try:
+        return {s.name: s.type for s in load_config(config_path).servers}
+    except Exception:
+        return {}
+
+
+def _hop_labels(transport: str | None) -> tuple[str, str, str]:
+    """Narration for one downstream hop: (target, request leg, response leg)."""
+    if transport == "http":
+        return "remote HTTP server", "HTTP POST to its MCP endpoint", "HTTP response"
+    if transport == "stdio":
+        return "subprocess", "write to subprocess stdin", "read from subprocess stdout"
+    return "downstream server", "forward to the downstream server", "downstream response"
+
+
+async def _scenario_basics(
+    client: _GatewayClient, online: bool, transports: dict[str, str] | None = None
+) -> None:
     """initialize → tools/list → one namespaced tool call."""
     await _handshake(client)
 
@@ -617,12 +641,14 @@ async def _scenario_basics(client: _GatewayClient, online: bool) -> None:
 
     _log("  → Gateway resolves namespace:")
     parts = target.split("__", 1)
-    if len(parts) == 2:
-        _log(f'     "{target}" → server: "{parts[0]}", tool: "{parts[1]}"')
-        _log(f'  → Gateway forwards tools/call to subprocess "{parts[0]}"')
+    server = parts[0] if len(parts) == 2 else None
+    kind, request_leg, response_leg = _hop_labels((transports or {}).get(server or ""))
+    if server is not None:
+        _log(f'     "{target}" → server: "{server}", tool: "{parts[1]}"')
+        _log(f'  → Gateway forwards tools/call to {kind} "{server}" ({request_leg})')
 
     result = await client.call("tools/call", {"name": target, "arguments": args})
-    _log("  ← Subprocess responds with result")
+    _log(f"  ← {kind[0].upper() + kind[1:]} responds with result ({response_leg})")
     _log("  ← Gateway returns result to client")
     _log("")
 
@@ -641,11 +667,11 @@ async def _scenario_basics(client: _GatewayClient, online: bool) -> None:
             "    ▼",
             "  Gateway (mcp-baldr)",
             "    │  resolve namespace → identify server",
-            "    │  forward to subprocess stdin",
+            f"    │  {request_leg}",
             "    ▼",
-            f"  Downstream server ({parts[0] if len(parts) == 2 else 'unknown'})",
+            f"  {kind[0].upper() + kind[1:]} ({server or 'unknown'})",
             "    │  execute tool",
-            "    │  return result via stdout",
+            f"    │  return result ({response_leg})",
             "    ▼",
             "  Gateway → Client (result on stdout)",
         ]
@@ -1260,7 +1286,7 @@ async def main(config_path: Path | None = None, scenario: str = "basics") -> Non
         client = _GatewayClient(proc)
         client.start()
         if scenario == "basics":
-            await _scenario_basics(client, online or has_api_key)
+            await _scenario_basics(client, online or has_api_key, _server_transports(config_path))
         elif scenario == "resources":
             await _scenario_resources(client)
         elif scenario == "prompts":

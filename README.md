@@ -196,7 +196,7 @@ servers:
     timeout: 60
 ```
 
-HTTP servers (`type: http`) take `url` (required) and `headers` (static per-request headers — the supported form of auth) in place of the stdio process fields. Header values are redacted in `--learn` output.
+HTTP servers (`type: http`) take `url` (required) and `headers` (static per-request headers — the supported form of auth) in place of the stdio process fields. Header values are never written to logs or `--learn` traces, but they are stored in plain text in the config file (environment-variable substitution is on the [Roadmap](#roadmap)).
 
 Try it locally: `examples/http_config.yaml` mixes a stdio mock with a `type: http` downstream served by `examples/http_mock_server.py` (a real Streamable HTTP MCP server). Start the mock first (`python examples/http_mock_server.py --host 127.0.0.1 --port 9000`), then run `mcp-baldr examples/http_config.yaml` — the HTTP server's tools appear as `http_mock__echo`, `http_mock__add`, its prompts and resources likewise namespaced.
 
@@ -232,6 +232,8 @@ The gateway is a standard MCP stdio server; any MCP-compatible client can connec
 
 **Cursor / VS Code (MCP extension)** — point the client at `mcp-baldr /path/to/gateway_config.yaml`.
 
+> **Use absolute paths inside the config too.** A client starts Baldr from its own working directory, so relative server paths (like `examples/mock_server.py` in the bundled `gateway_config.yaml`) won't resolve and the gateway fails to start. See [Onboarding Lab 10](docs/ONBOARDING.md#lab-10-connect-an-ai-client) for setup and troubleshooting.
+
 **Programmatic (Python):**
 
 ```python
@@ -263,7 +265,7 @@ An educational mode prints tree-formatted JSON-RPC traces to **stderr** (stdout 
 mcp-baldr gateway_config.yaml --learn
 ```
 
-See the **[Learning Guide](docs/LEARNING.md)** for inspection configuration, session tracing, the `scripts/learn_traffic_init.py` traffic utility, and the honest capability matrix.
+See the **[Learning Guide](docs/LEARNING.md)** for inspection configuration, session tracing, the `scripts/learn_traffic_init.py` traffic utility, and the honest capability matrix. Running Baldr for a team? Start with the **[Onboarding Guide](docs/ONBOARDING.md)**: twelve operator labs covering config checks, failures, logs, AI clients, and containers.
 
 ## Docker
 
@@ -296,6 +298,14 @@ Project history by phase lives in **[CHANGELOG.md](CHANGELOG.md)**. Not yet buil
   - *Startup:* if one enabled downstream fails to start (missing command, exits immediately, hangs on `initialize`, or errors on `tools/list`), the whole gateway aborts, and servers that already started are not cleaned up. Planned: start servers concurrently, each in its own `try/except` with its own timeout; clean up and mark a failed server unhealthy; log a summary such as "3 of 4 servers healthy". Open decisions: tolerate failures by default with an opt-in `startup.fail_fast`; whether to start anyway or exit non-zero when every server fails; background retry of failed servers.
   - *Large responses (bug):* a single downstream response over about 64 KiB (one JSON line) permanently kills that server's reader, so every later call to it times out while it still looks healthy. Planned: raise the line limit, make the reader survive a bad message, and kill a server whose reader dies so the existing crash handling takes over.
   - *Unbounded buffers (from code review, not yet tested):* the stderr buffer grows without limit, and a flood of notifications spawns unbounded tasks. Planned: bound both.
+- **Operator experience** — gaps found while writing the operator labs in [docs/ONBOARDING.md](docs/ONBOARDING.md), each confirmed by running it:
+  - *Secrets in config:* header and `env` values must be written in the YAML in plain text. Planned: `${VAR}` environment-variable substitution (and optionally a secrets file), so tokens stay out of the config.
+  - *Config check without starting servers:* validating a config today means launching every server. Planned: a `--check` flag that validates the YAML and reports problems such as missing executables and relative paths, then exits.
+  - *Startup errors:* a server that fails to start ends the gateway with a Python traceback, and the cause is only in the last line or in a `Subprocess crashed` log entry. Planned: a one-line `error: server '<name>' failed to start: <reason>` (exit code 1), alongside the fault-isolation startup work above.
+  - *HTTP reconnection:* a remote server that comes back after being lost stays removed until the gateway restarts. Planned: background reconnect with backoff, and a configurable health-ping interval (today fixed at `timeout / 3`).
+  - *Restart budget:* `max_restarts` counts every restart since the gateway started, so an occasionally crashing server eventually stays down. Planned: reset the count after a period of healthy running.
+  - *Runtime status:* server health is visible only in the logs. Planned: a status view (for example a log summary on a signal, or a gateway-provided status tool) listing each server's state, restart count, and item counts.
+  - *Container image:* the `Dockerfile` image has no Node.js and no `[examples]` extras, so `npx` servers and the example Python servers won't run in it. Planned: a documented way to extend the image, or published variants.
 - **Real-stdio regression coverage for relaying and concurrent serving** — the fixes in Phase 9.3 (`_serve` handling client requests in per-request tasks; non-pipe stdin bridging) are verified only by manual runs (the `relay`/`subscriptions` traffic-init scenarios and a standalone probe), because the pytest suite simulates the upstream client by monkeypatching `Gateway._send_request` instead of answering over stdio. Planned: subprocess-level tests that spawn the gateway against `examples/full_mock_server.py`, advertise `sampling`/`roots` (and deliberately omit `elicitation`), answer the gateway's `gw-*` requests from a real pipe client, and assert the relayed `server_request` tool result and the honest refusal; interleaving coverage (a relay answer and a second client request arriving while a slow `tools/call` is in flight); and coverage for stdin that is a regular file or TTY instead of a pipe (the bridge path).
 - **More traffic-init scenarios** — `scripts/learn_traffic_init.py` ships `basics`, `resources`, `prompts`, `errors`, `subscriptions` (the full subscription lifecycle: dedup on subscribe, translated `resources/updated` forwarding gated on subscriptions, unsubscribe cleanup, `list_changed` refresh-and-forward, redacted `notifications/message`), `pagination` (walking `nextCursor` pages across the aggregated lists, plus the invalid-params error for a tampered cursor), and `relay` (a client advertising `sampling`/`roots` gets those server→client requests relayed end to end; `elicitation`, deliberately not advertised, is honestly refused). Still to build: `multi` (stdio and HTTP downstreams side by side, with version negotiation visible), `all` (run every scenario in order), and a downstream-crash probe for the `errors` scenario.
 - **Persistence layer** — gateway state is currently in-memory (the only on-disk state is the Learning Lab's progress file).

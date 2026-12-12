@@ -125,6 +125,53 @@ class TestMalformedInput:
             await asyncio.wait_for(proc.wait(), timeout=10.0)
 
     @pytest.mark.asyncio
+    async def test_non_object_and_stray_messages_do_not_crash(self, tmp_path: Path):
+        """Batches, scalars, stray responses, and method-less requests are handled.
+
+        Each used to be a problem: a JSON array or scalar crashed the gateway
+        with AttributeError, and a pasted response object got an error reply
+        (JSON-RPC forbids replying to a response).  After all of them the
+        gateway must still answer a normal request.
+        """
+        config_path = write_two_server_config(tmp_path)
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "mcp_baldr.gateway.server",
+            str(config_path),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        async def read() -> dict:
+            return json.loads(await asyncio.wait_for(proc.stdout.readline(), timeout=10.0))
+
+        try:
+            lines = [
+                b'[{"jsonrpc":"2.0","id":1,"method":"ping"}]',
+                b"42",
+                b'{"jsonrpc":"2.0","id":7,"result":{}}',  # unsolicited response
+                b'{"jsonrpc":"2.0","id":2}',  # request without a method
+                b'{"jsonrpc":"2.0","id":3,"method":"ping"}',
+            ]
+            for line in lines:
+                proc.stdin.write(line + b"\n")
+            await proc.stdin.drain()
+
+            batch, scalar, missing, ping = await read(), await read(), await read(), await read()
+            assert batch["id"] is None and batch["error"]["code"] == -32600
+            assert "batch" in batch["error"]["message"].lower()
+            assert scalar["id"] is None and scalar["error"]["code"] == -32600
+            # The stray response (id 7) produced no reply at all.
+            assert missing["id"] == 2 and missing["error"]["code"] == -32600
+            assert ping == {"jsonrpc": "2.0", "id": 3, "result": {}}
+            assert proc.returncode is None
+        finally:
+            proc.stdin.close()
+            await asyncio.wait_for(proc.wait(), timeout=10.0)
+
+    @pytest.mark.asyncio
     async def test_unknown_method_returns_error(self, tmp_path: Path):
         """Unknown MCP method returns a method-not-found error."""
         config_path = write_two_server_config(tmp_path)

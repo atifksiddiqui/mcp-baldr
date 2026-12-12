@@ -189,6 +189,19 @@ def handle_tools_list(req_id: int | str) -> str:
     return make_response(req_id, {"tools": TOOLS})
 
 
+def _both_ints(a: object, b: object) -> bool:
+    """True if both values are real integers (``bool`` is excluded)."""
+    return all(isinstance(v, int) and not isinstance(v, bool) for v in (a, b))
+
+
+def _tool_error(req_id: int | str, message: str) -> str:
+    """A tool-level failure: a successful JSON-RPC response with isError true."""
+    return make_response(
+        req_id,
+        {"content": [{"type": "text", "text": message}], "isError": True},
+    )
+
+
 def handle_tools_call(req_id: int | str, params: dict) -> str:
     name = params.get("name")
     arguments = params.get("arguments", {})
@@ -202,8 +215,9 @@ def handle_tools_call(req_id: int | str, params: dict) -> str:
         )
 
     if name == "add":
-        a = arguments.get("a", 0)
-        b = arguments.get("b", 0)
+        a, b = arguments.get("a", 0), arguments.get("b", 0)
+        if not _both_ints(a, b):
+            return _tool_error(req_id, "add expects integer arguments 'a' and 'b'")
         return make_response(
             req_id,
             {"content": [{"type": "text", "text": str(a + b)}], "isError": False},
@@ -218,8 +232,9 @@ def handle_tools_call(req_id: int | str, params: dict) -> str:
         )
 
     if name == "multiply":
-        a = arguments.get("a", 0)
-        b = arguments.get("b", 0)
+        a, b = arguments.get("a", 0), arguments.get("b", 0)
+        if not _both_ints(a, b):
+            return _tool_error(req_id, "multiply expects integer arguments 'a' and 'b'")
         return make_response(
             req_id,
             {"content": [{"type": "text", "text": str(a * b)}], "isError": False},

@@ -4,6 +4,66 @@ All notable development milestones for Baldr (mcp-baldr) are recorded here,
 organized by the build phase in which they landed. The project is
 pre-1.0; versions will be tagged as the API stabilizes.
 
+## Phase 10.1 — Operator guide, JSON-RPC console, input robustness
+
+Docs: the two guides now have distinct jobs. `docs/ONBOARDING.md` is for
+**running** Baldr; `docs/LEARNING.md` is for **understanding** it. They link
+to each other instead of repeating each other.
+
+- `docs/ONBOARDING.md` rewritten as an operator guide with 12 labs: smoke
+  test, a reusable `check.jsonl` config check, reading config errors, startup
+  failures and `enabled: false`, a remote HTTP server with auth headers, losing
+  a remote server, stdio crash recovery, timeouts, logs (`jq` recipes and the
+  messages worth alerting on), connecting an AI client (absolute paths), real
+  third-party servers, and containers. The traffic-runner lab moved out to
+  the Learning Guide. Every lab except the container one was run and its
+  expected output copied from the run (Docker was not available)
+- `docs/LEARNING.md` gained section 3, "Drive the gateway by hand (JSON-RPC
+  console)": five exercises covering requests vs. notifications vs.
+  responses, namespaced routing, protocol errors vs. tool errors, messages
+  that get no reply, and replies matched by `id` rather than order. It uses
+  the new `examples/console_config.yaml` (same tools as
+  `gateway_config.yaml`, plus a slow server, with quiet logs). The traffic
+  runner is now section 4
+- Corrected docs that said header values are "redacted in `--learn` output".
+  Headers are never printed at all; the README, ONBOARDING, and the
+  `HttpServerConfig` docstring now say so, and that values remain plain text
+  in the config file. Verified for `headers` and `env` at `DEBUG` log level;
+  `args` *are* logged, so ONBOARDING warns against putting secrets there
+- README: the Claude Desktop example now warns that relative server paths in
+  the config fail when a client launches Baldr; new **Operator experience**
+  roadmap item listing the gaps the labs exposed (`${VAR}` substitution, a
+  `--check` flag, clean startup errors, HTTP reconnect, restart-budget reset,
+  runtime status, container image limits)
+
+Gateway fixes found while writing the console exercises:
+
+- **A JSON array or scalar on stdin crashed the gateway**
+  (`AttributeError: 'list' object has no attribute 'get'`). A JSON-RPC batch
+  now gets `-32600 Batch requests are not supported` (MCP removed batching in
+  2025-06-18), any other non-object gets `-32600 Message must be a JSON
+  object`, and the gateway keeps serving
+- **A response object pasted into stdin got an error reply**
+  (`-32601 Method not found: `). JSON-RPC forbids replying to a response; such
+  messages are now dropped with a `WARNING` log. A message with an `id` but no
+  `method`, `result`, or `error` now gets `-32600 Request is missing
+  'method'`
+- **Every client request was traced twice under `--learn`.** This was a
+  regression from Phase 9.3, which moved request handling into per-request
+  tasks but left the old trace call in `_serve`. Requests are traced once
+  again
+- New regression test `test_non_object_and_stray_messages_do_not_crash`
+  drives a real gateway subprocess through all of the above
+
+Fixture fixes:
+
+- `examples/mock_server.py`: `add`/`multiply` with non-integer arguments
+  crashed the mock (`"two" + 3` raised `TypeError`, killing the subprocess),
+  or returned nonsense (`"six" * 7` → `"sixsix…"`). They now return a tool
+  error (`isError: true`) as their `inputSchema` implies
+- `examples/slow_server.py`: `tools/call` returned an empty `{}` instead of a
+  tool result; it now returns `done after <N>s`
+
 ## Phase 10 — Streamable HTTP: parity with stdio
 
 HTTP downstreams now support the same capability surface as stdio ones.

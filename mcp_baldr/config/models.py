@@ -176,7 +176,8 @@ class HttpServerConfig(BaseServerConfig):
         url: The server's single MCP endpoint URL (``POST`` target).
         headers: Static headers sent on every request — the supported form of
             authentication for now (e.g. ``Authorization: Bearer ...``).
-            Header values are redacted in educational ``--learn`` output.
+            Header values are never written to logs or ``--learn`` traces
+            (they are still stored in plain text in the config file).
         enabled: When ``False`` the gateway skips this server at startup.
     """
 

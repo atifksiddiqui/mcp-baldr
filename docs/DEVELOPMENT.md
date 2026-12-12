@@ -67,7 +67,9 @@ mcp-baldr/
 │   │   ├── uri.py             # Reversible namespaced resource URIs
 │   │   └── pagination.py      # Opaque, stable cursor pagination
 │   ├── transports/
-│   │   └── stdio.py           # StdioTransport: subprocess bridge + crash monitoring
+│   │   ├── base.py            # DownstreamTransport interface the gateway depends on
+│   │   ├── stdio.py           # StdioTransport: subprocess bridge + crash monitoring
+│   │   └── http.py            # HttpTransport: Streamable HTTP (MRTR relay, listen, health)
 │   ├── routing/
 │   │   └── router.py          # RequestRouter: method → handler dispatch
 │   ├── registry/
@@ -86,22 +88,30 @@ mcp-baldr/
 ├── examples/
 │   ├── mock_server.py               # Tools-only mock MCP server
 │   ├── full_mock_server.py          # Capability-complete mock (all protocol surfaces)
+│   ├── http_mock_server.py          # Streamable HTTP mock (MRTR, subscriptions/listen)
 │   ├── slow_server.py               # Slow MCP server for timeout testing
-│   └── learning_network_config.yaml  # Local + live search config
-├── tests/                      # 16 test files (see README "Testing" section)
+│   ├── console_config.yaml          # Config for the JSON-RPC console exercises
+│   ├── http_config.yaml             # stdio + HTTP downstreams side by side
+│   ├── real_servers_config.yaml     # Real key-less servers (time, fetch, memory)
+│   └── learning_network_config.yaml # Local + live search config
+├── tests/                      # 18 test modules + conftest.py (see README "Testing")
 ├── scripts/
 │   ├── quick_e2e.py            # Single-server verification
 │   ├── verify_multi_server.py  # Multi-server routing verification
-│   ├── example_client.py      # Example MCP client connecting to the gateway
-│   └── learn_traffic_init.py   # Educational traffic initiation (offline/online)
+│   ├── example_client.py       # Example MCP client connecting to the gateway
+│   ├── learn.py                # Learning Lab viewer (lessons, capability matrix)
+│   └── learn_traffic_init.py   # Traffic runner: 7 scenarios with forwarded traces
 ├── docs/
-│   └── LEARNING.md             # Educational guide: inspection + traffic initiation
+│   ├── ONBOARDING.md           # Operator guide: running Baldr (12 labs)
+│   ├── LEARNING.md             # Understanding MCP: traces, JSON-RPC console, traffic runner
+│   └── DEVELOPMENT.md          # This file
 ├── CHANGELOG.md                # Development milestones by phase
 ├── Dockerfile                  # Containerized deployment
 ├── gateway_config.yaml         # Default configuration (two mock servers)
 ├── enhanced_config.yaml        # Enhanced educational tool set config
 ├── LICENSE
-└── pyproject.toml
+├── README.md                   # Overview, configuration reference, roadmap
+└── pyproject.toml              # Package metadata; extras: [dev], [examples]
 ```
 
 ## Release Checklist
@@ -109,5 +119,5 @@ mcp-baldr/
 - [ ] All tests pass: `python -m pytest tests/ -v`
 - [ ] Lint passes: `ruff check mcp_baldr/ tests/ examples/ scripts/`
 - [ ] Version bumped in `pyproject.toml`
-- [ ] `README.md` and `DEVELOPMENT.md` are up to date
+- [ ] `README.md`, `CHANGELOG.md`, and the guides in `docs/` (`ONBOARDING.md`, `LEARNING.md`, `DEVELOPMENT.md`) are up to date
 - [ ] Commit and tag: `git tag v0.x.0 && git push --tags`

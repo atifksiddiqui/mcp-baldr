@@ -54,6 +54,11 @@ def main() -> None:
                     }
                 ]
             }
+        elif method == "tools/call":
+            result = {
+                "content": [{"type": "text", "text": f"done after {DELAY:g}s"}],
+                "isError": False,
+            }
         else:
             result = {}
 

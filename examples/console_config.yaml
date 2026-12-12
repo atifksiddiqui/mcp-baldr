@@ -1,0 +1,34 @@
+# JSON-RPC Console Configuration
+# ──────────────────────────────
+# Used by the hand-driven exercises in docs/LEARNING.md ("Drive the gateway
+# by hand"). Same mock servers and tool names as gateway_config.yaml, plus a
+# deliberately slow server so you can watch replies arrive out of order.
+# Logging is set to WARNING so the console shows the --learn trace without
+# routine INFO log lines in between.
+#
+# Run from the repository root:
+#   mcp-baldr examples/console_config.yaml --learn
+servers:
+  # Provides: mock_a__echo, mock_a__add
+  - name: mock_a
+    command: python3
+    args: [examples/mock_server.py]
+
+  # Provides: mock_b__greet, mock_b__multiply
+  - name: mock_b
+    command: python3
+    args: [examples/mock_server.py]
+    env:
+      MOCK_TOOLS: "alt"
+
+  # Provides: slow__slow_tool (answers tools/call after MOCK_DELAY seconds)
+  - name: slow
+    command: python3
+    args: [examples/slow_server.py]
+    env:
+      MOCK_DELAY: "3"
+    timeout: 10
+
+logging:
+  level: WARNING
+  format: text
