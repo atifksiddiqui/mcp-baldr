@@ -170,14 +170,26 @@ class HttpMockServer:
         _wait_for_port(self.host, self.port)
         return self
 
-    def __exit__(self, *exc: object) -> None:
-        if self._proc is not None:
-            self._proc.terminate()
+    def stop(self, *, kill: bool = False) -> None:
+        """Terminate the spawned server (usable mid-test, not just on exit).
+
+        ``kill=True`` sends SIGKILL immediately, simulating a remote server
+        that vanishes without a graceful shutdown (uvicorn's graceful path
+        would otherwise wait on the client's open listen stream).
+        """
+        if self._proc is not None and self._proc.poll() is None:
+            if kill:
+                self._proc.kill()
+            else:
+                self._proc.terminate()
             try:
                 self._proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 self._proc.kill()
                 self._proc.wait()
+
+    def __exit__(self, *exc: object) -> None:
+        self.stop()
 
 
 # -- Fixtures ------------------------------------------------------------------

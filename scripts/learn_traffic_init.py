@@ -23,13 +23,25 @@ Scenarios (``--scenario``):
   prompt and a resource.
 - ``errors``: the JSON-RPC errors the gateway returns for bad requests, and a
   tool-level error (``isError``) for contrast.
+- ``subscriptions``: resources/subscribe (with downstream dedup),
+  notifications/resources/updated translated back to namespaced URIs and
+  forwarded only while subscribed, unsubscribe cleanup, list_changed
+  refresh-and-forward, and redacted notifications/message forwarding.
+- ``pagination``: walking tools/resources/prompts lists page by page with the
+  gateway's opaque, stable cursors, plus the error a tampered cursor earns.
+- ``relay``: server→client requests (sampling/createMessage, roots/list)
+  relayed to the client only when it advertised the capability, and an
+  honest refusal for one it did not (elicitation).
 
 Config modes:
 
 - **Auto (default):** builds a config on the fly.  For ``basics``, if
   ``BRAVE_API_KEY`` is set the live Brave Search server is added; otherwise
   only the local mock server is used.  The other scenarios use the
-  capability-complete mock server (``examples/full_mock_server.py``).
+  capability-complete mock server (``examples/full_mock_server.py``); the
+  ``errors`` scenario also adds the enhanced tool mock, and ``pagination``
+  sets a small ``pagination.page_size`` so the aggregate splits into several
+  pages.
 - **Explicit config:** ``--config PATH`` runs the scenario against any gateway
   config.  Scenarios discover what the gateway exposes and skip steps it does
   not support.
@@ -40,6 +52,9 @@ Run::
     python scripts/learn_traffic_init.py --scenario resources
     python scripts/learn_traffic_init.py --scenario prompts
     python scripts/learn_traffic_init.py --scenario errors
+    python scripts/learn_traffic_init.py --scenario subscriptions
+    python scripts/learn_traffic_init.py --scenario pagination
+    python scripts/learn_traffic_init.py --scenario relay
     BRAVE_API_KEY="your-key" python scripts/learn_traffic_init.py   # live search
     python scripts/learn_traffic_init.py --config enhanced_config.yaml
 """
@@ -54,7 +69,9 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
+from mcp_baldr.protocol.pagination import InvalidCursorError, decode_cursor
 from mcp_baldr.protocol.uri import NamespacedURIError, decode_namespaced_uri, encode_namespaced_uri
 from mcp_baldr.transports.stdio import StdioTransportError
 
@@ -62,7 +79,15 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MOCK_SERVER = str(PROJECT_ROOT / "examples" / "mock_server.py")
 FULL_MOCK_SERVER = str(PROJECT_ROOT / "examples" / "full_mock_server.py")
 
-SCENARIOS = ("basics", "resources", "prompts", "errors")
+SCENARIOS = (
+    "basics",
+    "resources",
+    "prompts",
+    "errors",
+    "subscriptions",
+    "pagination",
+    "relay",
+)
 
 # Pipe read limit: a tools/list trace or response line can exceed asyncio's
 # 64 KiB default line limit.
@@ -144,6 +169,10 @@ def _build_config(online: bool, scenario: str = "basics") -> str:
             # The enhanced mock adds a tool that fails at the tool level
             # (isError: true), for contrast with protocol-level errors.
             lines.extend(_server_block("enhanced", MOCK_SERVER, {"MOCK_TOOLS": "enhanced"}))
+        if scenario == "pagination":
+            # A small page size splits the aggregate into several pages so
+            # the cursor walk has something to walk.
+            lines.extend(["pagination:", "  page_size: 2"])
     lines.extend(
         [
             "learning:",
@@ -339,31 +368,123 @@ def _select_target_tool(tools: list[dict], online: bool) -> tuple[str | None, di
 
 
 class _GatewayClient:
-    """Minimal JSON-RPC client driving the gateway subprocess over its pipes."""
+    """Minimal JSON-RPC client driving the gateway subprocess over its pipes.
+
+    A background reader task continuously consumes the gateway's stdout so
+    traffic can flow in both directions, not only while the client awaits a
+    response:
+
+    - responses to client requests resolve the matching pending future;
+    - gateway→client requests (``sampling/createMessage`` etc.) are answered
+      through installed :meth:`set_request_handler` handlers;
+    - notifications (``notifications/*``) are narrated dimly, recorded, and
+      can be awaited with :meth:`wait_notification`.
+    """
+
+    _READ_TIMEOUT = 30.0
 
     def __init__(self, proc: asyncio.subprocess.Process) -> None:
         assert proc.stdin is not None
         assert proc.stdout is not None
         self._proc = proc
         self._next_id = 0
+        self._pending: dict[int, asyncio.Future[dict]] = {}
+        self._request_handlers: dict[str, Any] = {}
+        self.notifications: list[tuple[str, dict]] = []
+        self._new_notification = asyncio.Event()
+        self._reader_task: asyncio.Task[None] | None = None
+
+    def start(self) -> None:
+        """Spawn the stdout reader task (idempotent)."""
+        if self._reader_task is None:
+            self._reader_task = asyncio.create_task(self._read_loop(), name="gw-client-reader")
+
+    def set_request_handler(self, method: str, handler: Any) -> None:
+        """Install the result handler answering a gateway→client *method*.
+
+        The handler receives the request params and returns the result dict
+        the client sends back, completing the relay round trip.
+        """
+        self._request_handlers[method] = handler
 
     async def _send(self, msg: dict) -> None:
         assert self._proc.stdin is not None
         self._proc.stdin.write((json.dumps(msg) + "\n").encode())
         await self._proc.stdin.drain()
 
-    async def _read_response(self, msg_id: int) -> dict:
-        """Read lines until the response for *msg_id*, skipping notifications."""
+    async def _read_loop(self) -> None:
         assert self._proc.stdout is not None
-        while True:
-            line = await asyncio.wait_for(self._proc.stdout.readline(), timeout=30.0)
-            if not line:
-                raise StdioTransportError("Gateway closed stdout")
-            message = json.loads(line)
-            if message.get("id") == msg_id and "method" not in message:
-                return message
-            if "method" in message:
-                _log(f"  {_DIM}(gateway notification: {message['method']}){_RESET}")
+        try:
+            while True:
+                try:
+                    line = await asyncio.wait_for(
+                        self._proc.stdout.readline(), timeout=self._READ_TIMEOUT
+                    )
+                except TimeoutError:
+                    # Idle tick on a live gateway: keep draining.
+                    continue
+                if not line:
+                    break
+                try:
+                    message = json.loads(line)
+                except json.JSONDecodeError:
+                    _log(f"  {_DIM}(gateway sent an unparseable line){_RESET}")
+                    continue
+                await self._dispatch(message)
+        except Exception as exc:  # narrate instead of dying silently
+            _log(f"  {_RED}(client stdout reader stopped: {exc!r}){_RESET}")
+        finally:
+            for fut in self._pending.values():
+                if not fut.done():
+                    fut.set_exception(StdioTransportError("Gateway closed stdout"))
+
+    async def _dispatch(self, message: dict) -> None:
+        msg_id = message.get("id")
+        method = message.get("method")
+
+        if method is not None and msg_id is None:
+            # Notification from the gateway.
+            params = message.get("params") or {}
+            self.notifications.append((method, params))
+            self._new_notification.set()
+            return
+
+        if method is not None and msg_id is not None:
+            # Gateway→client request: answer via an installed handler, if any.
+            params = message.get("params") or {}
+            _log(f"  {_DIM}(gateway request: {method} → answering){_RESET}")
+            handler = self._request_handlers.get(method)
+            if handler is None:
+                _log(f"  {_YELLOW}(gateway request without a client handler: {method}){_RESET}")
+                await self._send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "error": {
+                            "code": -32601,
+                            "message": f"learn client: no handler for {method}",
+                        },
+                    }
+                )
+                return
+            try:
+                result = handler(params)
+            except Exception as exc:  # defensive: never wedge the relay
+                await self._send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "error": {"code": -32603, "message": f"learn client handler error: {exc}"},
+                    }
+                )
+                return
+            await self._send({"jsonrpc": "2.0", "id": msg_id, "result": result})
+            return
+
+        # Response to a client request (ours, since gateway ids are "gw-*").
+        fut = self._pending.get(msg_id)
+        if fut is not None and not fut.done():
+            fut.set_result(message)
 
     async def notify(self, method: str, params: dict | None = None) -> None:
         """Send a notification (no response expected)."""
@@ -373,8 +494,24 @@ class _GatewayClient:
         """Send a request and return the full JSON-RPC response (result or error)."""
         self._next_id += 1
         msg_id = self._next_id
-        await self._send({"jsonrpc": "2.0", "id": msg_id, "method": method, "params": params or {}})
-        response = await self._read_response(msg_id)
+        future: asyncio.Future[dict] = asyncio.get_running_loop().create_future()
+        self._pending[msg_id] = future
+        try:
+            await self._send(
+                {"jsonrpc": "2.0", "id": msg_id, "method": method, "params": params or {}}
+            )
+            try:
+                response = await asyncio.wait_for(future, timeout=self._READ_TIMEOUT)
+            except TimeoutError:
+                # Distinguish slow real servers (network-bound tools/prompts,
+                # cold npx/npm start) from a dead gateway in the narration.
+                raise StdioTransportError(
+                    "no response within 30s — the gateway or a downstream server "
+                    "may be slow; consider raising `timeout` for that server in the "
+                    "config"
+                ) from None
+        finally:
+            self._pending.pop(msg_id, None)
         # Give the stderr forwarder a moment to flush this exchange's trace.
         await asyncio.sleep(_SETTLE_SECONDS)
         return response
@@ -387,16 +524,60 @@ class _GatewayClient:
             raise StdioTransportError(f"Error (code={err.get('code')}): {err.get('message')}")
         return response["result"]
 
+    def notification_count(self, method: str) -> int:
+        """How many recorded notifications carry *method*."""
+        return sum(1 for m, _ in self.notifications if m == method)
 
-async def _handshake(client: _GatewayClient) -> dict:
-    """Run the MCP initialize handshake and narrate it.  Returns the result."""
+    async def wait_notification(
+        self, method: str, params_contains: dict | None = None, timeout: float = 15.0
+    ) -> dict:
+        """Await a recorded notification matching *method* (and params superset).
+
+        Raises:
+            StdioTransportError: If no matching notification arrives within
+                *timeout* seconds.
+        """
+
+        def _matches(params: dict) -> bool:
+            if not params_contains:
+                return True
+            return all(params.get(k) == v for k, v in params_contains.items())
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            for m, params in self.notifications:
+                if m == method and _matches(params):
+                    return params
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise StdioTransportError(f"no '{method}' notification within {timeout}s")
+            self._new_notification.clear()
+            try:
+                await asyncio.wait_for(self._new_notification.wait(), timeout=remaining)
+            except TimeoutError:
+                continue
+
+
+async def _handshake(client: _GatewayClient, capabilities: dict | None = None) -> dict:
+    """Run the MCP initialize handshake and narrate it.  Returns the result.
+
+    *capabilities* lets a scenario advertise client-side capabilities
+    (``sampling``/``elicitation``/``roots``) so server→client relaying can be
+    exercised selectively.
+    """
+    client.start()
+    advertised = capabilities if capabilities is not None else {}
+    if advertised:
+        keys = ", ".join(sorted(advertised))
+        _log(f"  Client advertises capabilities: {keys}")
     _log("Step 1: MCP initialize handshake...")
     _log('  → Client sends initialize {"protocolVersion": "2026-07-28", ...}')
     init_result = await client.call(
         "initialize",
         {
             "protocolVersion": "2026-07-28",
-            "capabilities": {},
+            "capabilities": advertised,
             "clientInfo": {"name": "learn-traffic-init", "version": "0.1.0"},
         },
     )
@@ -705,6 +886,294 @@ async def _scenario_errors(client: _GatewayClient) -> None:
     _log("Errors scenario complete.")
 
 
+def _find_tool(tools: list[dict], local_suffix: str) -> str | None:
+    """Return the namespaced name of the first tool whose local name matches."""
+    for t in tools:
+        if t["name"].endswith(f"__{local_suffix}"):
+            return t["name"]
+    return None
+
+
+async def _scenario_subscriptions(client: _GatewayClient) -> None:
+    """subscribe → dedup → updated forwarding (namespaced) → unsubscribe →
+    list_changed refresh → logging/message forwarding (redacted)."""
+    init_result = await _handshake(client)
+    caps = init_result.get("capabilities") or {}
+    res_caps = caps.get("resources") or {}
+
+    if "resources" not in caps or not res_caps.get("subscribe"):
+        _log(
+            f"{_YELLOW}Step 2 skipped — this gateway does not advertise resources with "
+            f"subscriptions.{_RESET}"
+        )
+        _log("Run without --config (auto mode uses the capability-complete mock), or")
+        _log("point --config at a config whose downstreams offer resources.subscribe.")
+        return
+
+    _log("Step 2: Discovering resources (resources/list)...")
+    resources = (await client.call("resources/list")).get("resources", [])
+    if not resources:
+        _log(f"{_YELLOW}No resources to subscribe to in this config.{_RESET}")
+        return
+    target_uri = resources[0]["uri"]
+    other_uri = resources[1]["uri"] if len(resources) > 1 else None
+    _log(f"  ← {len(resources)} resource(s); subscribing to: {target_uri}")
+    _log("")
+
+    server_name, original_uri = decode_namespaced_uri(target_uri)
+    _log("Step 3: Subscribing (resources/subscribe) — with deduplication")
+    _log(f"  → Client subscribes to the namespaced URI {target_uri}")
+    _log(f'  → Gateway decodes it to server "{server_name}", original URI "{original_uri}"')
+    _log("     and forwards resources/subscribe with the ORIGINAL URI downstream.")
+    await client.call("resources/subscribe", {"uri": target_uri})
+    _log("  → Client subscribes a SECOND time to the same URI")
+    await client.call("resources/subscribe", {"uri": target_uri})
+    _log(
+        f"     {_DIM}Both calls succeed, but only ONE downstream resources/subscribe "
+        f"appears in the trace: the gateway deduplicates per (server, URI).{_RESET}"
+    )
+    _log("")
+
+    tools = (await client.call("tools/list")).get("tools", [])
+    emit_update = _find_tool(tools, "emit_resource_update")
+    if emit_update is None:
+        _log(
+            f"{_YELLOW}Step 4 skipped — no update-affordance tool in this config "
+            f"(auto mode provides one).{_RESET}"
+        )
+        return
+
+    _log("Step 4: Downstream emits notifications/resources/updated")
+    _log(f"  → tools/call {emit_update} with the ORIGINAL uri ({original_uri})")
+    await client.call("tools/call", {"name": emit_update, "arguments": {"uri": original_uri}})
+    params = await client.wait_notification(
+        "notifications/resources/updated", params_contains={"uri": target_uri}
+    )
+    _log(f"  ← Gateway forwarded the notification with the TRANSLATED uri: {params['uri']}")
+    _log(
+        f"     {_DIM}The client only ever sees namespaced URIs; translation happens "
+        f"inside the gateway.{_RESET}"
+    )
+    _log("")
+
+    if other_uri is not None:
+        _, other_original = decode_namespaced_uri(other_uri)
+        updated_before = client.notification_count("notifications/resources/updated")
+        _log("Step 5: An update for a resource the client is NOT subscribed to")
+        _log(f"  → tools/call {emit_update} with uri {other_original} (never subscribed)")
+        await client.call("tools/call", {"name": emit_update, "arguments": {"uri": other_original}})
+        await asyncio.sleep(1.0)
+        forwarded = client.notification_count("notifications/resources/updated") - updated_before
+        _log(f"  ← forwarded: {forwarded} notification(s)")
+        _log(
+            f"     {_DIM}Zero is correct: updates are only forwarded for subscribed "
+            f"URIs; the rest are dropped, not relayed blindly.{_RESET}"
+        )
+        _log("")
+
+    _log("Step 6: Unsubscribing stops the forwarding (resources/unsubscribe)")
+    _log(f"  → Client unsubscribes from {target_uri}")
+    await client.call("resources/unsubscribe", {"uri": target_uri})
+    await client.call("tools/call", {"name": emit_update, "arguments": {"uri": original_uri}})
+    await asyncio.sleep(1.0)
+    _log("  ← still nothing forwarded upstream — the subscription is gone")
+    _log("")
+
+    emit_changed = _find_tool(tools, "emit_list_changed")
+    if emit_changed is None:
+        _log(f"{_YELLOW}Step 7 skipped — no list-changed affordance tool in this config.{_RESET}")
+    else:
+        _log("Step 7: Downstream emits notifications/tools/list_changed")
+        _log(f"  → tools/call {emit_changed}")
+        await client.call("tools/call", {"name": emit_changed, "arguments": {}})
+        await client.wait_notification("notifications/tools/list_changed")
+        _log("  ← Gateway re-discovered that server's tools, refreshed its registries,")
+        _log("     and forwarded notifications/tools/list_changed upstream so the")
+        _log("     client knows to re-fetch its lists.")
+        after = (await client.call("tools/list")).get("tools", [])
+        _log(f"  ← a fresh tools/list still returns {len(after)} tool(s)")
+        _log("")
+
+    if "logging" in caps:
+        _log("Step 8: Log-message forwarding (logging/setLevel → notifications/message)")
+        _log('  → Client sends logging/setLevel {"level": "debug"}')
+        await client.call("logging/setLevel", {"level": "debug"})
+        params = await client.wait_notification("notifications/message")
+        _log(
+            f"  ← forwarded notification: logger={params.get('logger')!r}, "
+            f"level={params.get('level')!r}"
+        )
+        _log(
+            f"     {_DIM}The logger is prefixed with the originating server and the "
+            f"data payload is redacted before it reaches the client.{_RESET}"
+        )
+        _log("")
+
+    _log("Subscriptions scenario complete.")
+
+
+async def _scenario_pagination(client: _GatewayClient) -> None:
+    """Walking aggregated */list results page by page with opaque cursors."""
+    await _handshake(client)
+
+    _log("Step 2: How the gateway paginates")
+    _log_block(
+        [
+            "  - downstream lists are fetched IN FULL at discovery time;",
+            "  - the gateway paginates the aggregate itself, so a downstream's own",
+            "    paging is irrelevant upstream;",
+            "  - cursors are opaque, stable across membership changes (they record",
+            "    the last id returned, not an offset), and tamper-evident.",
+        ]
+    )
+    _log("")
+
+    listings = (
+        ("tools/list", "tools", "name", "tool names"),
+        ("resources/list", "resources", "uri", "resource URIs"),
+        ("prompts/list", "prompts", "name", "prompt names"),
+    )
+    for method, items_key, id_key, label in listings:
+        _log(f"Step: walking {method} ({label})")
+        params: dict | None = {}
+        pages = 0
+        ids: list[str] = []
+        cursor_shown = False
+        while True:
+            result = await client.call(method, params)
+            page = result.get(items_key, [])
+            pages += 1
+            ids.extend(str(it.get(id_key, "")) for it in page)
+            if page:
+                shown = ", ".join(str(it.get(id_key, "")) for it in page)
+                _log(f"  page {pages}: {shown}")
+            next_cursor = result.get("nextCursor")
+            if next_cursor is None:
+                break
+            if not cursor_shown:
+                cursor_shown = True
+                _log(f"  nextCursor (opaque): {next_cursor[:32]}...")
+                try:
+                    after_id = decode_cursor(next_cursor)
+                except InvalidCursorError:
+                    after_id = "(undecodable)"
+                _log(
+                    f"     {_DIM}peeking inside it for learning only: 'after' = "
+                    f"{after_id!r} — the next page starts strictly after this id{_RESET}"
+                )
+            params = {"cursor": next_cursor}
+            if pages >= 20:  # defensive bound
+                _log(f"  {_YELLOW}(stopping after 20 pages — runaway cursor?){_RESET}")
+                break
+        _log(f"  ← {pages} page(s), {len(ids)} item(s) total across pages")
+        if pages == 1:
+            _log(
+                f"     {_DIM}One page: this aggregate fits within the page size "
+                f"(page_size 2 in auto mode; lists with more items, like the tools "
+                f"walk above, split across pages).{_RESET}"
+            )
+        _log("")
+
+    _log("Step 3: A tampered cursor is rejected, not guessed at")
+    _log("  → tools/list with cursor '@@@not-a-real-cursor@@@'")
+    response = await client.request("tools/list", {"cursor": "@@@not-a-real-cursor@@@"})
+    error = response.get("error")
+    if error:
+        _log(f"  ← JSON-RPC error {error.get('code')}: {error.get('message')}")
+    else:
+        _log(f"  ← {_YELLOW}unexpected success:{_RESET} {json.dumps(response.get('result'))[:120]}")
+    _log(
+        f"     {_DIM}Cursors are validated (base64url, versioned, well-shaped); a forged "
+        f"one earns invalid params rather than a mis-paged result.{_RESET}"
+    )
+    _log("")
+    _log("Pagination scenario complete.")
+
+
+def _sampling_answer(params: dict) -> dict:
+    return {
+        "role": "assistant",
+        "content": {"type": "text", "text": "relayed answer from the learn client"},
+        "model": "learn-client",
+    }
+
+
+def _roots_answer(params: dict) -> dict:
+    return {"roots": [{"uri": "file:///workspace", "name": "workspace"}]}
+
+
+async def _scenario_relay(client: _GatewayClient) -> None:
+    """server→client requests: relayed when advertised, refused when not."""
+    capabilities = {"sampling": {}, "roots": {}}
+    _log("This client advertises 'sampling' and 'roots' — but deliberately NOT")
+    _log("'elicitation', so both relay outcomes can be watched in one session.")
+    _log("")
+    await _handshake(client, capabilities=capabilities)
+
+    tools = (await client.call("tools/list")).get("tools", [])
+    server_request = _find_tool(tools, "server_request")
+    if server_request is None:
+        _log(f"{_YELLOW}Step 2 skipped — no server-request affordance tool in this config.{_RESET}")
+        _log("Run without --config (auto mode uses the capability-complete mock, whose")
+        _log("server_request tool issues sampling/elicitation/roots requests). HTTP")
+        _log("downstreams do not issue server→client requests yet, so a config whose")
+        _log("servers are all `type: http` cannot exercise this relay.")
+        return
+
+    client.set_request_handler("sampling/createMessage", _sampling_answer)
+    client.set_request_handler("roots/list", _roots_answer)
+    prefix = server_request.split("__", 1)[0]
+
+    async def _relay_step(kind: str, narration: list[str]) -> None:
+        _log(f"Step: {kind} — relayed end to end")
+        for line in narration:
+            _log(f"  {line}")
+        _log(f"  → tools/call {server_request} (kind: {kind})")
+        result = await client.call(
+            "tools/call", {"name": server_request, "arguments": {"kind": kind}}
+        )
+        _show_content(result.get("content", []))
+        _log(
+            f"     {_DIM}Round trip: downstream request → gateway checks the client's "
+            f"advertised capability → gateway asks the client (a 'gw-*' id in the "
+            f"trace) → client answers → gateway relays the answer downstream → the "
+            f"tool returns it here as an ordinary result.{_RESET}"
+        )
+        _log("")
+
+    await _relay_step(
+        "sampling",
+        [
+            f"The downstream ({prefix}) issues sampling/createMessage.",
+            "The client advertised 'sampling', so the gateway relays the request",
+            "and answers with the handler installed above (a stub LLM answer).",
+        ],
+    )
+    await _relay_step(
+        "roots",
+        [
+            "The downstream issues roots/list.",
+            "The client advertised 'roots', so the gateway relays it and the client",
+            "returns one workspace root, which flows back downstream.",
+        ],
+    )
+
+    _log("Step: elicitation — honestly refused")
+    _log(f"  → tools/call {server_request} (kind: elicitation)")
+    result = await client.call(
+        "tools/call", {"name": server_request, "arguments": {"kind": "elicitation"}}
+    )
+    _show_content(result.get("content", []))
+    _log(f"  ← isError: {result.get('isError')}")
+    _log(
+        f"     {_DIM}The client never advertised 'elicitation', so there is nobody to "
+        f"answer: the gateway refuses the relay with a method-not-found error to the "
+        f"downstream instead of fabricating or auto-approving an answer.{_RESET}"
+    )
+    _log("")
+    _log("Relay scenario complete.")
+
+
 # -- Main flow -----------------------------------------------------------------
 
 
@@ -789,6 +1258,7 @@ async def main(config_path: Path | None = None, scenario: str = "basics") -> Non
 
     try:
         client = _GatewayClient(proc)
+        client.start()
         if scenario == "basics":
             await _scenario_basics(client, online or has_api_key)
         elif scenario == "resources":
@@ -797,6 +1267,12 @@ async def main(config_path: Path | None = None, scenario: str = "basics") -> Non
             await _scenario_prompts(client)
         elif scenario == "errors":
             await _scenario_errors(client)
+        elif scenario == "subscriptions":
+            await _scenario_subscriptions(client)
+        elif scenario == "pagination":
+            await _scenario_pagination(client)
+        elif scenario == "relay":
+            await _scenario_relay(client)
     except StdioTransportError as exc:
         _log(f"{_RED}Transport error: {exc}{_RESET}")
     except Exception as exc:

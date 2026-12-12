@@ -5,18 +5,22 @@
 # All of these come from the official reference-server collection:
 #   https://github.com/modelcontextprotocol/servers
 #
-# Run from the repository root (the mock server path below is relative):
+# Run from the repository root (the mock server path and the `.venv/bin/python`
+# interpreter below are relative to it):
 #
 #   mcp-baldr examples/real_servers_config.yaml
 #   python scripts/learn_traffic_init.py --config examples/real_servers_config.yaml
 #
 # PREREQUISITES
-#   time, fetch  Python servers. Install them into the same environment that
-#                `python3` resolves to when the gateway runs (your activated
-#                virtualenv, for example):
-#                    pip install mcp-server-time mcp-server-fetch
-#                No Python environment to manage? Use the uvx alternatives in
-#                the comments below (requires https://docs.astral.sh/uv/).
+#   time, fetch  Python servers. Install them into this repo's virtualenv:
+#                    pip install -e ".[examples]"
+#                (equivalently: pip install mcp-server-time mcp-server-fetch)
+#                The entries below launch them with `.venv/bin/python` — the
+#                repo venv interpreter — so they work whether or not the venv
+#                is activated. If your layout differs, either activate the
+#                venv and switch the commands to `python3`, or use the uvx
+#                alternatives in the comments below
+#                (requires https://docs.astral.sh/uv/).
 #   memory       Node server run through npx. Needs Node.js and network access
 #                on first run (the package is downloaded from npm).
 #
@@ -37,7 +41,7 @@ servers:
   # Time and timezone conversion (IANA timezone names).
   # Provides: time__get_current_time, time__convert_time, time__get_time_ago
   - name: time
-    command: python3
+    command: .venv/bin/python
     args: ["-m", "mcp_server_time"]
     enabled: true
   # uvx alternative (no pip install needed):
@@ -46,9 +50,12 @@ servers:
 
   # Fetch a public URL and return it as Markdown (real network I/O).
   # Provides: fetch__fetch (a tool, and also a prompt of the same name)
+  # Note: `prompts/get`/`tools/call` on this server do real HTTP, which can
+  # outlast the default 30s response timeout, so this entry raises it.
   - name: fetch
-    command: python3
+    command: .venv/bin/python
     args: ["-m", "mcp_server_fetch"]
+    timeout: 60
     enabled: true
   # uvx alternative (no pip install needed):
   #   command: uvx

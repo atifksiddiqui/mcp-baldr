@@ -13,20 +13,42 @@ spec's localhost recommendation.
 
 Capability surface (mirrors the stdio full mock where it makes sense):
 
-- tools:     ``echo``, ``add``
+- tools:     ``echo``, ``add``, ``slow_add``
 - resources: ``mock://docs/readme.txt`` (text) + a ``mock://docs/{name}.txt``
              template
 - prompts:   ``greeting``, ``summarize``
 - completion for prompt/resource references
+- subscriptions/listen (SEP-2575): ``MCPServer`` serves the stream with its
+  in-memory subscription bus
 
-Server→client requests (sampling/elicitation/roots) and ``subscriptions/listen``
-change streams are intentionally absent — those are deferred roadmap items for
-the HTTP path, so the mock does not advertise or exercise them.
+Test affordances (invoked as tool calls, never automatic), so the transport's
+subscription/notification/relay parity can be exercised against this server:
+
+- ``emit_resource_update`` — publish a ``ResourceUpdated`` event to
+  ``subscriptions/listen`` subscribers.
+- ``emit_list_changed``    — publish a ``ToolsListChanged`` event.
+- ``emit_log_message``    — send a ``notifications/message`` log frame (its
+  payload deliberately carries a secret-shaped value so the gateway's
+  upstream redaction can be observed).
+- ``server_request``      — issue a server→client request
+  (``sampling/createMessage``, ``elicitation/create``, or ``roots/list``) and
+  await the relayed response (or error); the tool result reports the outcome.
+- ``slow_add``            — sleeps briefly before answering, for per-call
+  timeout-override tests.
 
 Run directly::
 
     python examples/http_mock_server.py --host 127.0.0.1 --port 9000
     # endpoint: http://127.0.0.1:9000/mcp
+
+This script is a *downstream server*, not a gateway config: passing it to
+``mcp-baldr`` fails (the CLI expects a gateway YAML). To see the gateway
+proxy it, start it as above, then run the gateway against
+``examples/http_config.yaml`` (a mixed stdio + HTTP config whose `type: http`
+entry points at ``http://127.0.0.1:9000/mcp``). Its tools then surface as
+``http_mock__echo`` / ``http_mock__add``, its prompts as
+``http_mock__greeting`` / ``http_mock__summarize``, and its resources under
+``baldr+http_mock://`` URIs.
 
 Environment:
     MOCK_SERVER_NAME  overrides the advertised server name (default "http-mock").
@@ -35,9 +57,19 @@ Environment:
 from __future__ import annotations
 
 import argparse
+import asyncio
+import json
 import os
+import warnings
 
+from mcp import types
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.context import Context
+from mcp.shared.exceptions import MCPDeprecationWarning
+
+# The legacy logging notification used by `emit_log_message` is deprecated on
+# 2026-07-28 wires (SEP-2577); keep the SDK's deprecation chatter out of stderr.
+warnings.filterwarnings("ignore", category=MCPDeprecationWarning)
 
 SERVER_NAME = os.environ.get("MOCK_SERVER_NAME", "http-mock")
 
@@ -57,6 +89,102 @@ def echo(text: str) -> str:
 def add(a: int, b: int) -> int:
     """Add two integers and return the sum."""
     return a + b
+
+
+@mcp.tool()
+async def slow_add(a: int, b: int) -> int:
+    """Add two integers after a deliberate delay (timeout-override tests)."""
+    await asyncio.sleep(0.3)
+    return a + b
+
+
+# -- Subscription / notification / relay affordances ---------------------------
+
+
+@mcp.tool()
+async def emit_resource_update(uri: str, ctx: Context) -> str:
+    """Test affordance: publish a ResourceUpdated event for a URI."""
+    await ctx.notify_resource_updated(uri)
+    return f"emitted update for {uri}"
+
+
+@mcp.tool()
+async def emit_list_changed(ctx: Context) -> str:
+    """Test affordance: publish a ToolsListChanged event."""
+    await ctx.notify_tools_changed()
+    return "emitted tools/list_changed"
+
+
+@mcp.tool()
+async def emit_log_message(ctx: Context) -> str:
+    """Test affordance: send a notifications/message log frame.
+
+    The payload includes a secret-shaped value so upstream redaction is
+    observable through the gateway.  On modern (2026-07-28) wires the legacy
+    logging notification is deprecated (SEP-2577); the tool reports the
+    outcome rather than failing opaquely.
+    """
+    try:
+        await ctx.log(
+            "debug",
+            {"note": "http-mock log frame", "api_key": "sk-demo-123456"},
+            logger="http-mock",
+        )
+    except Exception as exc:
+        return json.dumps({"status": "error", "error": {"message": str(exc)}})
+    return json.dumps({"status": "ok"})
+
+
+def _input_request(kind: str) -> types.InputRequest:
+    """The embedded server→client request for *kind* (2026-07-28 MRTR form)."""
+    if kind == "sampling":
+        return types.CreateMessageRequest(
+            params=types.CreateMessageRequestParams(
+                messages=[
+                    types.SamplingMessage(
+                        role="user",
+                        content=types.TextContent(type="text", text="Say hi."),
+                    )
+                ],
+                max_tokens=16,
+            )
+        )
+    if kind == "elicitation":
+        return types.ElicitRequest(
+            params=types.ElicitRequestFormParams(
+                message="Please provide a value.",
+                requested_schema={"type": "object", "properties": {"answer": {"type": "string"}}},
+            )
+        )
+    if kind == "roots":
+        return types.ListRootsRequest()
+    raise ValueError(f"Unknown server-request kind: {kind}")
+
+
+@mcp.tool()
+async def server_request(kind: str, ctx: Context) -> str | types.InputRequiredResult:
+    """Test affordance: ask the client for input and report the outcome.
+
+    ``kind`` selects ``sampling`` (``sampling/createMessage``),
+    ``elicitation`` (``elicitation/create``), or ``roots`` (``roots/list``).
+
+    On 2026-07-28 wires server→client requests travel as Multi Round-Trip
+    Requests (MRTR, SEP-2322): the first round returns an
+    ``InputRequiredResult`` embedding the request; the client fulfils it and
+    retries with ``input_responses``, which this tool reads and reports as a
+    JSON string (``status: ok`` with the client's answer).  A client that
+    refuses aborts its own retry loop, so the refusal surfaces client-side.
+    """
+    answers = ctx.input_responses or {}
+    if kind in answers:
+        answer = answers[kind]
+        return json.dumps(
+            {
+                "status": "ok",
+                "result": answer.model_dump(by_alias=True, mode="json", exclude_none=True),
+            }
+        )
+    return types.InputRequiredResult(input_requests={kind: _input_request(kind)})
 
 
 # -- Resources ----------------------------------------------------------------

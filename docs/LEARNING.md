@@ -128,9 +128,11 @@ When you inspect an `initialize` handshake with `--learn` — or run the HTTP te
 └───────────────────────────────────────────────────────────────────────
 ```
 
-**Why this happens.** This is MCP version negotiation working exactly as designed — not a bug. During `initialize`, the client *proposes* a protocol version (Baldr sends `types.LATEST_PROTOCOL_VERSION`, currently `2026-07-28`), and the **server** chooses which version it will actually speak and returns it in the result. The current `mcp` SDK's server runtime settles on `2025-11-25` as its stable baseline, so that is what comes back. Baldr does not force the latest version or reject the downgrade: it records whatever the server returns (`transport.server_protocol_version`) and routes JSON-RPC frames transparently on the negotiated version.
+**Why this happens.** This is MCP version negotiation working as designed. The classic `initialize` handshake only negotiates the pre-2026 revisions, so a server answers it with its handshake baseline (`2025-11-25`) even when it also speaks `2026-07-28`. The 2026-07-28 revision negotiates through a separate `server/discover` request instead.
 
-The takeaway: version negotiation is **per-downstream and server-chosen**. A different downstream could negotiate `2026-07-28`, and Baldr would record that instead — each server's negotiated version is captured independently in the capability registry. Because the message *shapes* are identical across these revisions for the methods Baldr proxies, aggregation works regardless of which version any individual downstream lands on.
+**What Baldr does about it.** For Streamable HTTP downstreams, Baldr sends `server/discover` right after the handshake. If the server answers, Baldr records `2026-07-28` (`transport.server_protocol_version`) and uses the modern features of that revision: `subscriptions/listen` streams for change events and Multi Round-Trip Requests for sampling/elicitation/roots. If the server does not support discovery, Baldr keeps the `2025-11-25` session and uses the classic paths (`resources/subscribe`, change notifications, standalone server→client requests). Stdio downstreams stay on the handshake version they negotiate.
+
+The takeaway: version negotiation is **per-downstream and server-chosen**. Each server's negotiated version is captured independently in the capability registry, and Baldr adapts its wire behavior to it. Clients never see the difference: the gateway translates both eras into the same upstream messages.
 
 ### Configuration
 
@@ -200,15 +202,21 @@ Pick what to watch with `--scenario` (default: `basics`):
 | `resources` | `resources/list`, reversible `baldr+<server>://` URIs, reading a text and a binary resource, resource templates |
 | `prompts` | `prompts/list`, `prompts/get` with arguments, argument completion for a prompt and for a resource |
 | `errors` | The JSON-RPC errors the gateway returns for bad requests (`-32601`, `-32602`), plus a tool-level `isError` result for contrast |
+| `subscriptions` | The full subscription lifecycle: `resources/subscribe` (with the gateway's per-(server, URI) dedup), `notifications/resources/updated` translated back to namespaced URIs and forwarded *only while subscribed*, a dropped update for an unsubscribed URI, `resources/unsubscribe` cleanup, `tools/list_changed` refresh-and-forward, and redacted `notifications/message` forwarding |
+| `pagination` | Walking aggregated `tools/list`, `resources/list`, and `prompts/list` page by page with the gateway's opaque, stable cursors (a peek inside one for learning), plus the invalid-params error a tampered cursor earns |
+| `relay` | Server→client relaying: `sampling/createMessage` and `roots/list` relayed to the client only because it advertised those capabilities, and `elicitation/create` honestly refused because it did not — the gateway never auto-approves |
 
 ```bash
 python scripts/learn_traffic_init.py --scenario resources
 python scripts/learn_traffic_init.py --scenario errors 2>/tmp/errors-trace.log
+python scripts/learn_traffic_init.py --scenario subscriptions
+python scripts/learn_traffic_init.py --scenario pagination
+python scripts/learn_traffic_init.py --scenario relay
 ```
 
-`basics` uses the simple tool mock (plus live Brave Search if a key is set, below). The other scenarios use the capability-complete mock (`examples/full_mock_server.py`), and `errors` adds the enhanced tool mock for the `isError` example. A scenario that needs a capability the gateway doesn't have (for example `resources` against `gateway_config.yaml`) says so and stops instead of failing.
+`basics` uses the simple tool mock (plus live Brave Search if a key is set, below). The other scenarios use the capability-complete mock (`examples/full_mock_server.py`), and `errors` adds the enhanced tool mock for the `isError` example. Auto mode for `pagination` also sets `pagination.page_size: 2` so the aggregate actually splits into several pages. A scenario that needs a capability the gateway doesn't have (for example `resources` against `gateway_config.yaml`) says so and stops instead of failing.
 
-More scenarios (subscriptions, pagination, the sampling relay, stdio and HTTP downstreams side by side, a run-everything mode, and a downstream-crash probe) are planned; see the Roadmap in the [README](../README.md).
+More scenarios (stdio and HTTP downstreams side by side, a run-everything mode, and a downstream-crash probe) are planned; see the Roadmap in the [README](../README.md).
 
 ### Packet journey
 
@@ -322,6 +330,6 @@ Keys whose names look sensitive are masked; values that *look* like secrets (bea
 - MCP Fundamentals curriculum (4 lessons × 3 depth levels) with real source references
 - Gateway wiring that captures real events, verified isolated when disabled
 - The `learn.py` terminal viewer and the honest capability matrix
-- Scenario-based traffic generation (`basics`, `resources`, `prompts`, `errors`) with the gateway's trace forwarded
+- Scenario-based traffic generation (`basics`, `resources`, `prompts`, `errors`, `subscriptions`, `pagination`, `relay`) with the gateway's trace forwarded
 
-**Not yet built (deferred):** the browser UI and interactive architecture diagram, guided exercises, knowledge-check quizzes, the Transport/Security labs, and the remaining traffic scenarios (subscriptions, pagination, sampling relay, mixed stdio + HTTP, run-everything mode, downstream-crash probe). A web front-end is a separate project; this layer is designed so any UI can be built on the same event and curriculum data.
+**Not yet built (deferred):** the browser UI and interactive architecture diagram, guided exercises, knowledge-check quizzes, the Transport/Security labs, and the remaining traffic scenarios (mixed stdio + HTTP, run-everything mode, downstream-crash probe). A web front-end is a separate project; this layer is designed so any UI can be built on the same event and curriculum data.

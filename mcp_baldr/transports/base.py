@@ -22,13 +22,14 @@ The interface is deliberately the *exact* surface the gateway uses today:
 - callbacks: :meth:`set_crash_callback`, :meth:`set_notification_callback`,
   :meth:`set_request_callback`
 
-Not every binding can honor every method (for example, the 2026-07-28
-Streamable HTTP binding carries server→client requests via Multi Round-Trip
-Requests rather than as standalone requests, so :meth:`send_response` /
-:meth:`send_error_response` may be inapplicable there).  A binding that cannot
-support a method should document that and raise :class:`TransportError`; it
-MUST still provide the method so the gateway can treat all transports
-uniformly.
+Bindings carry server→client requests differently on the wire (stdio uses
+standalone JSON-RPC requests; 2026-07-28 Streamable HTTP embeds them in
+Multi Round-Trip Requests), but every binding surfaces them through the
+request callback with a request id and resolves them via
+:meth:`send_response` / :meth:`send_error_response`, so the gateway's relay
+logic is shared.  A binding that genuinely cannot support a method should
+document that and raise :class:`TransportError`; it MUST still provide the
+method so the gateway can treat all transports uniformly.
 """
 
 from __future__ import annotations

@@ -17,6 +17,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+examples = [
+    "mcp-server-fetch",
+    "mcp-server-time",
+]
 dev = [
     "pytest>=9.0,<10",
     "pytest-asyncio>=1.4,<2",

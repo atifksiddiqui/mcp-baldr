@@ -100,15 +100,18 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import signal
+import stat
 import sys
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
 
 from mcp import types
 
-from mcp_baldr.config import load_config
+from mcp_baldr.config import ConfigError, load_config
 from mcp_baldr.config.models import HttpServerConfig, StdioServerConfig
 from mcp_baldr.educational.inspector import ProtocolInspector
 from mcp_baldr.gateway.subscription_manager import SubscriptionManager
@@ -237,6 +240,12 @@ class Gateway:
         # client's response.  Keyed by the gateway-generated request id.
         self._pending_client_requests: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._client_req_seq: int = 0
+        # Client requests currently being handled.  Each runs in its own task
+        # so the stdin read loop keeps consuming messages while a slow request
+        # (e.g. a network-bound tools/call) is still in flight — crucial for
+        # server→client relaying, where the client's answer to a gateway
+        # request must be read and resolved promptly.
+        self._client_request_tasks: set[asyncio.Task[None]] = set()
         # Page size for aggregated list results (tools/resources/prompts).
         self._page_size: int = self.config.pagination.page_size
         # Unified request router — capabilities register their handlers here.
@@ -1088,17 +1097,57 @@ class Gateway:
         finally:
             await self.stop()
 
+    @staticmethod
+    def _bridge_stdin_to_reader(
+        loop: asyncio.AbstractEventLoop, reader: asyncio.StreamReader
+    ) -> None:
+        """Feed a non-pipe stdin (regular file, TTY, closed fd) into *reader*.
+
+        :meth:`loop.connect_read_pipe` raises ``ValueError`` for anything that
+        is not a pipe or socket, which used to crash the gateway when it was
+        launched with stdin redirected from a file or attached to a terminal.
+        A daemon thread copies raw bytes from the real stdin and hands them to
+        the asyncio ``StreamReader`` on the event loop, ending with EOF so the
+        serving loop exits exactly as it does for pipe-backed stdin.
+        """
+
+        def pump() -> None:
+            try:
+                for chunk in iter(lambda: sys.stdin.buffer.read1(65536), b""):
+                    loop.call_soon_threadsafe(reader.feed_data, chunk)
+            except (OSError, ValueError, AttributeError):
+                # Unreadable/closed stdin: treat as immediate EOF.
+                pass
+            finally:
+                loop.call_soon_threadsafe(reader.feed_eof)
+
+        threading.Thread(target=pump, name="stdin-bridge", daemon=True).start()
+
     async def _serve(self, shutdown: asyncio.Event) -> None:
         """Main loop: read JSON-RPC from stdin, dispatch, write to stdout.
 
         Uses :class:`asyncio.StreamReader` for stdin so that signal-based
         shutdown can cleanly cancel a pending read without leaving a
-        blocked thread.
+        blocked thread.  Client requests are handled in per-request tasks so
+        the loop keeps reading stdin while handlers run — required for the
+        server→client relay path, whose responses arrive mid-request.
         """
         loop = asyncio.get_running_loop()
         reader = asyncio.StreamReader()
         protocol = asyncio.StreamReaderProtocol(reader)
-        await loop.connect_read_pipe(lambda: protocol, sys.stdin)
+        try:
+            mode = os.fstat(sys.stdin.fileno()).st_mode
+            is_pipe = stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)
+        except (OSError, ValueError):
+            is_pipe = False
+        if is_pipe:
+            await loop.connect_read_pipe(lambda: protocol, sys.stdin)
+        else:
+            # connect_read_pipe only accepts pipes/sockets, but stdin can also
+            # be a regular file (``gateway cfg < requests.jsonl``) or a TTY.
+            # Bridge such streams with a daemon thread that feeds the same
+            # StreamReader the serving loop below consumes.
+            self._bridge_stdin_to_reader(loop, reader)
 
         while not shutdown.is_set():
             readline_task = asyncio.ensure_future(reader.readline())
@@ -1168,44 +1217,83 @@ class Gateway:
                 extra={"method": method, "id": msg_id},
             )
 
-            try:
-                result = await self._handle_request(method, params)
-                if self.inspector:
-                    self.inspector.client_response(method, result, msg_id)
-                if self.collector is not None:
-                    self.collector.record(
-                        ProcessingStage.CLIENT_RESPONSE,
-                        method=method,
-                        request_id=msg_id,
-                        success=True,
-                        metadata={"result": result},
-                    )
-                self._send_response(msg_id, result)
-            except MethodNotFoundError as exc:
-                self._record_error(msg_id, ERR_METHOD_NOT_FOUND, str(exc))
-                self._send_error(msg_id, ERR_METHOD_NOT_FOUND, str(exc))
-            except (
-                ToolNotFoundError,
-                ResourceNotFoundError,
-                PromptNotFoundError,
-                InvalidParamsError,
-                InvalidCursorError,
-            ) as exc:
-                self._record_error(msg_id, ERR_INVALID_PARAMS, str(exc))
-                self._send_error(msg_id, ERR_INVALID_PARAMS, str(exc))
-            except ServerNotAvailableError as exc:
-                self._record_error(msg_id, ERR_INTERNAL, str(exc))
-                self._send_error(msg_id, ERR_INTERNAL, str(exc))
-            except TransportError as exc:
-                self._record_error(msg_id, ERR_INTERNAL, str(exc))
-                self._send_error(msg_id, ERR_INTERNAL, str(exc))
-            except Exception as exc:
-                logger.exception(
-                    "Unhandled error handling request",
-                    extra={"method": method},
+            # Handle each request in its own task so this read loop keeps
+            # consuming stdin: the client's response to a gateway→client
+            # relay request (sampling/elicitation/roots), notifications, and
+            # further requests must be processed while a slow request — e.g. a
+            # network-bound tools/call — is still in flight.  Responses carry
+            # their own ids, so out-of-order completion is harmless.
+            task = asyncio.create_task(
+                self._process_client_request(msg_id, method, params),
+                name=f"client-request-{msg_id}",
+            )
+            self._client_request_tasks.add(task)
+            task.add_done_callback(self._client_request_tasks.discard)
+
+        # Let in-flight request handlers finish (bounded) before returning so
+        # shutdown does not cut off responses the client is still awaiting.
+        if self._client_request_tasks:
+            await asyncio.wait(self._client_request_tasks, timeout=5.0)
+            for task in self._client_request_tasks:
+                task.cancel()
+
+    async def _process_client_request(
+        self, msg_id: int | str, method: str, params: dict[str, Any]
+    ) -> None:
+        """Handle one client request and write its response (or error).
+
+        Runs as its own task from :meth:`_serve`; all exceptions are mapped
+        to JSON-RPC errors so a failing handler never kills the task
+        silently.
+        """
+        if self.inspector:
+            self.inspector.client_request(method, params, msg_id)
+        if self.collector is not None:
+            self.collector.record(
+                ProcessingStage.CLIENT_REQUEST,
+                method=method,
+                request_id=msg_id,
+                metadata={"params": params},
+            )
+
+        try:
+            result = await self._handle_request(method, params)
+            if self.inspector:
+                self.inspector.client_response(method, result, msg_id)
+            if self.collector is not None:
+                self.collector.record(
+                    ProcessingStage.CLIENT_RESPONSE,
+                    method=method,
+                    request_id=msg_id,
+                    success=True,
+                    metadata={"result": result},
                 )
-                self._record_error(msg_id, ERR_INTERNAL, f"Internal error: {exc}")
-                self._send_error(msg_id, ERR_INTERNAL, f"Internal error: {exc}")
+            self._send_response(msg_id, result)
+        except MethodNotFoundError as exc:
+            self._record_error(msg_id, ERR_METHOD_NOT_FOUND, str(exc))
+            self._send_error(msg_id, ERR_METHOD_NOT_FOUND, str(exc))
+        except (
+            ToolNotFoundError,
+            ResourceNotFoundError,
+            PromptNotFoundError,
+            InvalidParamsError,
+            InvalidCursorError,
+        ) as exc:
+            self._record_error(msg_id, ERR_INVALID_PARAMS, str(exc))
+            self._send_error(msg_id, ERR_INVALID_PARAMS, str(exc))
+        except ServerNotAvailableError as exc:
+            self._record_error(msg_id, ERR_INTERNAL, str(exc))
+            self._send_error(msg_id, ERR_INTERNAL, str(exc))
+        except TransportError as exc:
+            self._record_error(msg_id, ERR_INTERNAL, str(exc))
+            self._send_error(msg_id, ERR_INTERNAL, str(exc))
+        except Exception as exc:
+            logger.exception(
+                "Unhandled error handling request",
+                extra={"method": method},
+            )
+            self._record_error(msg_id, ERR_INTERNAL, f"Internal error: {exc}")
+            self._send_error(msg_id, ERR_INTERNAL, f"Internal error: {exc}")
 
     async def _handle_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         """Dispatch an MCP request through the unified router.
@@ -1421,7 +1509,26 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    asyncio.run(Gateway(args.config, force_learning=args.learn).run())
+    try:
+        gateway = Gateway(args.config, force_learning=args.learn)
+    except ConfigError as exc:
+        # Config problems are user errors: report them on stderr without a
+        # traceback, and hint at the common mistake of passing a downstream
+        # server script (e.g. examples/http_mock_server.py or mock_server.py)
+        # where a gateway YAML config is expected.
+        print(f"error: {exc}", file=sys.stderr)
+        if str(args.config).endswith(".py"):
+            print(
+                "hint: this looks like a downstream MCP server script, not a gateway "
+                "config. Run it separately (e.g. `python examples/http_mock_server.py`) "
+                "and point a gateway YAML at it — a `type: stdio` entry via "
+                "`command:`/`args:`, or a `type: http` entry via `url:`. "
+                "See examples/real_servers_config.yaml and examples/http_config.yaml.",
+                file=sys.stderr,
+            )
+        raise SystemExit(2) from None
+
+    asyncio.run(gateway.run())
 
 
 if __name__ == "__main__":

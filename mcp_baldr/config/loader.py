@@ -51,6 +51,8 @@ def load_config(path: str | Path) -> GatewayConfig:
         raw: Any = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     except yaml.YAMLError as exc:
         raise ConfigError(f"Failed to parse YAML in {config_path}: {exc}") from exc
+    except OSError as exc:
+        raise ConfigError(f"Failed to read {config_path}: {exc}") from exc
 
     if raw is None:
         raw = {}

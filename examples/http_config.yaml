@@ -1,0 +1,56 @@
+# Mixed stdio + Streamable HTTP Configuration
+# ────────────────────────────────────────────
+# One stdio mock server and one remote Streamable HTTP downstream, so you can
+# see the gateway aggregate both transport types through one connection.
+#
+# The HTTP downstream is examples/http_mock_server.py — a real MCP server
+# speaking the 2026-07-28 Streamable HTTP binding (endpoint: POST /mcp). It
+# must already be listening before the gateway starts:
+#
+#   1) in one terminal, start the HTTP mock (from the repository root):
+#        python examples/http_mock_server.py --host 127.0.0.1 --port 9000
+#   2) in another terminal, start the gateway against THIS file:
+#        mcp-baldr examples/http_config.yaml
+#        python scripts/learn_traffic_init.py --config examples/http_config.yaml
+#
+# What you get (namespaced per server):
+#   mock_a__echo, mock_a__add                     (stdio downstream)
+#   http_mock__echo, http_mock__add               (HTTP downstream)
+#   http_mock__greeting, http_mock__summarize     (prompts, HTTP downstream)
+#   baldr+http_mock://mock://docs/readme.txt      (resource, HTTP downstream)
+#   and a mock://docs/{name}.txt resource template
+#
+# The HTTP mock also exposes test affordance tools, so HTTP parity can be
+# watched through the gateway:
+#   http_mock__server_request      sampling/elicitation/roots relayed via
+#                                  Multi Round-Trip Requests (SEP-2322)
+#   http_mock__emit_resource_update  a subscriptions/listen ResourceUpdated
+#   http_mock__emit_list_changed     a subscriptions/listen ToolsListChanged
+#   http_mock__slow_add            a deliberately slow tool (timeouts)
+# The gateway negotiates 2026-07-28 with this server via server/discover and
+# pings it in the background; if it disappears, its items are unregistered.
+#
+# IMPORTANT: as with stdio downstreams, an enabled server that cannot be
+# reached aborts the whole gateway. If the HTTP mock is not running (or you
+# want a stdio-only quickstart), set `enabled: false` on the `http_mock`
+# entry, or use gateway_config.yaml instead.
+servers:
+  # Local stdio mock, same as in gateway_config.yaml.
+  - name: mock_a
+    command: python3
+    args:
+      - examples/mock_server.py
+    enabled: true
+
+  # Remote Streamable HTTP downstream: a single MCP endpoint accepting POST.
+  # `url` replaces the stdio process fields; `headers` (unused here) would
+  # carry static per-request auth such as Authorization: Bearer ...
+  - type: http
+    name: http_mock
+    url: http://127.0.0.1:9000/mcp
+    timeout: 60
+    enabled: true
+
+logging:
+  level: INFO        # DEBUG | INFO | WARNING | ERROR | CRITICAL
+  format: json       # json | text

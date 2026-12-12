@@ -33,7 +33,7 @@ A modular reverse proxy for Model Context Protocol (MCP) servers. The gateway sp
 | Sampling / Elicitation / Roots | `sampling/createMessage`, `elicitation/create`, `roots/list` | **Relayed** to the client (capability-gated, never auto-approved) |
 | Progress / Cancellation | `notifications/progress`, `notifications/cancelled` | Forwarded verbatim |
 
-Capabilities per transport: **stdio** downstreams support the full surface above. **Streamable HTTP** downstreams support the request/response capabilities (tools, resources, prompts, completion, logging, ping); HTTP-side server→client requests, live subscriptions, and legacy fallback are on the [Roadmap](#roadmap).
+Capabilities per transport: **stdio** and **Streamable HTTP** downstreams support the same surface above. Over HTTP, server→client requests ride Multi Round-Trip Requests (MRTR, SEP-2322) and live change events ride `subscriptions/listen` (SEP-2575) on 2026-07-28 downstreams, with automatic fallback to the classic paths on older ones; see [Remote servers over Streamable HTTP](#remote-servers-over-streamable-http). OAuth and the legacy HTTP+SSE transport are on the [Roadmap](#roadmap).
 
 ## Prerequisites
 
@@ -171,9 +171,10 @@ An AI client then sees `fs__read_file`, `github__create_issue`, `sqlite__query`,
 
 ### Try it with real servers
 
-`examples/real_servers_config.yaml` runs genuine, free, key-less MCP servers (`time`, `fetch`, `memory`) next to a mock, so you can see the gateway aggregate real third-party servers. Its header lists the prerequisites (a `pip install` for the two Python servers, and Node.js for `memory`). If any enabled server in a config can't start, the whole gateway fails to start, so disable the ones you can't run.
+`examples/real_servers_config.yaml` runs genuine, free, key-less MCP servers (`time`, `fetch`, `memory`) next to a mock, so you can see the gateway aggregate real third-party servers. Install the two Python reference servers into the repo virtualenv with `pip install -e ".[examples]"` (the config launches them via `.venv/bin/python`, so venv activation isn't required); `memory` needs Node.js. Run both commands from the repository root, since the config's paths are relative to it. If any enabled server in a config can't start, the whole gateway fails to start, so disable the ones you can't run.
 
 ```bash
+pip install -e ".[examples]"
 mcp-baldr examples/real_servers_config.yaml
 ```
 
@@ -197,7 +198,20 @@ servers:
 
 HTTP servers (`type: http`) take `url` (required) and `headers` (static per-request headers — the supported form of auth) in place of the stdio process fields. Header values are redacted in `--learn` output.
 
-The HTTP transport proxies the request/response capabilities (tools, resources, prompts, completion, logging, ping). Server→client requests (which 2026-07-28 carries via Multi Round-Trip Requests), live `subscriptions/listen` change streams, OAuth, and legacy HTTP+SSE fallback are not yet implemented over HTTP — see the [Roadmap](#roadmap). The stdio transport supports the full protocol surface.
+Try it locally: `examples/http_config.yaml` mixes a stdio mock with a `type: http` downstream served by `examples/http_mock_server.py` (a real Streamable HTTP MCP server). Start the mock first (`python examples/http_mock_server.py --host 127.0.0.1 --port 9000`), then run `mcp-baldr examples/http_config.yaml` — the HTTP server's tools appear as `http_mock__echo`, `http_mock__add`, its prompts and resources likewise namespaced.
+
+HTTP downstreams have parity with stdio:
+
+| Feature | How it works over HTTP |
+|---------|------------------------|
+| Request/response (tools, resources, prompts, completion, logging) | Typed SDK session calls, results converted back to MCP wire form |
+| Server→client requests (sampling, elicitation, roots) | On 2026-07-28 the downstream returns an `InputRequiredResult`; the transport fulfils each embedded request through the gateway's capability-gated relay and retries with `input_responses` (MRTR, SEP-2322). Older downstreams send standalone requests, bridged through the same relay. A refused input fails the call with the gateway's refusal; nothing is auto-approved |
+| Subscriptions and change events | On 2026-07-28 a `subscriptions/listen` stream (SEP-2575) covers tools/prompts/resources `list_changed` plus subscribed resource URIs; `resources/subscribe` returns once the server acknowledges the new filter. Older downstreams use classic `resources/subscribe` and notifications |
+| Log forwarding | Downstream `notifications/message` is redacted and server-tagged upstream, as with stdio (2026-07-28 deprecates this notification, SEP-2577, so modern servers may not send it) |
+| Health | A background ping monitor; two consecutive failures, or the SDK reporting a dropped stream, mark the server lost and unregister its items like a crashed stdio subprocess |
+| Per-call timeout | A per-request `timeout` override is honored; the server's `timeout` is the default |
+
+The protocol version is negotiated per server: Baldr runs `server/discover` after the handshake and records `2026-07-28` when the downstream supports it, otherwise the legacy handshake version. OAuth and the legacy HTTP+SSE transport are not yet supported (see the [Roadmap](#roadmap)).
 
 ## Usage with MCP Clients
 
@@ -276,13 +290,14 @@ See **[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)** for environment setup, the da
 
 Project history by phase lives in **[CHANGELOG.md](CHANGELOG.md)**. Not yet built — tracked as independent future workstreams:
 
-- **Streamable HTTP — full parity with stdio** — the downstream HTTP transport lands the request/response surface; still to do: server→client requests over HTTP (sampling/elicitation/roots via Multi Round-Trip Requests, SEP-2322), live change notifications via `subscriptions/listen`, authentication beyond static headers (OAuth), backward-compat with the legacy HTTP+SSE / pre-2026-07-28 Streamable HTTP revisions, **proactive connection-health detection** (a crashed/unreachable HTTP downstream is currently caught reactively on the next request, not auto-unregistered via a health monitor like stdio crashes), and **per-request timeout override** (the configured `timeout` is applied session-wide; a per-call override is accepted but not yet plumbed through the SDK session).
+- **Streamable HTTP — remaining gaps** — server→client requests (MRTR), `subscriptions/listen` change events, proactive health detection, per-request timeout overrides, and pre-2026-07-28 Streamable HTTP fallback shipped in Phase 10 (see [CHANGELOG.md](CHANGELOG.md)). Still to do: authentication beyond static headers (OAuth), and backward compatibility with servers that only speak the legacy HTTP+SSE transport (pre-Streamable-HTTP).
 - **Upstream Streamable HTTP** — let AI clients connect to Baldr itself over HTTP (today Baldr serves its upstream interface over stdio only).
 - **Downstream fault isolation** — one misbehaving server should never take the gateway down. Gaps confirmed by testing a deliberately faulty server:
   - *Startup:* if one enabled downstream fails to start (missing command, exits immediately, hangs on `initialize`, or errors on `tools/list`), the whole gateway aborts, and servers that already started are not cleaned up. Planned: start servers concurrently, each in its own `try/except` with its own timeout; clean up and mark a failed server unhealthy; log a summary such as "3 of 4 servers healthy". Open decisions: tolerate failures by default with an opt-in `startup.fail_fast`; whether to start anyway or exit non-zero when every server fails; background retry of failed servers.
   - *Large responses (bug):* a single downstream response over about 64 KiB (one JSON line) permanently kills that server's reader, so every later call to it times out while it still looks healthy. Planned: raise the line limit, make the reader survive a bad message, and kill a server whose reader dies so the existing crash handling takes over.
   - *Unbounded buffers (from code review, not yet tested):* the stderr buffer grows without limit, and a flood of notifications spawns unbounded tasks. Planned: bound both.
-- **More traffic-init scenarios** — `scripts/learn_traffic_init.py` ships `basics`, `resources`, `prompts` and `errors`. Still to build: `subscriptions` (subscribe, a live `resources/updated`, `list_changed`, unsubscribe), `pagination` (walk `nextCursor` pages across downstreams), `relay` (a client that advertises `sampling` versus one that doesn't, which is refused), `multi` (stdio and HTTP downstreams side by side, with version negotiation visible), `all` (run every scenario in order), and a downstream-crash probe for the `errors` scenario.
+- **Real-stdio regression coverage for relaying and concurrent serving** — the fixes in Phase 9.3 (`_serve` handling client requests in per-request tasks; non-pipe stdin bridging) are verified only by manual runs (the `relay`/`subscriptions` traffic-init scenarios and a standalone probe), because the pytest suite simulates the upstream client by monkeypatching `Gateway._send_request` instead of answering over stdio. Planned: subprocess-level tests that spawn the gateway against `examples/full_mock_server.py`, advertise `sampling`/`roots` (and deliberately omit `elicitation`), answer the gateway's `gw-*` requests from a real pipe client, and assert the relayed `server_request` tool result and the honest refusal; interleaving coverage (a relay answer and a second client request arriving while a slow `tools/call` is in flight); and coverage for stdin that is a regular file or TTY instead of a pipe (the bridge path).
+- **More traffic-init scenarios** — `scripts/learn_traffic_init.py` ships `basics`, `resources`, `prompts`, `errors`, `subscriptions` (the full subscription lifecycle: dedup on subscribe, translated `resources/updated` forwarding gated on subscriptions, unsubscribe cleanup, `list_changed` refresh-and-forward, redacted `notifications/message`), `pagination` (walking `nextCursor` pages across the aggregated lists, plus the invalid-params error for a tampered cursor), and `relay` (a client advertising `sampling`/`roots` gets those server→client requests relayed end to end; `elicitation`, deliberately not advertised, is honestly refused). Still to build: `multi` (stdio and HTTP downstreams side by side, with version negotiation visible), `all` (run every scenario in order), and a downstream-crash probe for the `errors` scenario.
 - **Persistence layer** — gateway state is currently in-memory (the only on-disk state is the Learning Lab's progress file).
 - **Interactive architecture diagram (web UI)** — a browser-based explorer over the Learning Lab's event and curriculum data.
 
